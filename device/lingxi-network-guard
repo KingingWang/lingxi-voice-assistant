@@ -1,0 +1,21 @@
+#!/system/bin/sh
+#
+# Independent root watchdog that keeps Wi-Fi and Bluetooth enabled.
+#
+# Design constraints:
+# - This script contains NO disable path. All arguments are ignored.
+# - It only ever runs "svc wifi enable" and "svc bluetooth enable".
+# - The in-app ConnectivityGuard is the first line; this daemon survives app crashes.
+#
+
+while true; do
+    if [ "$(getprop sys.boot_completed)" = "1" ]; then
+        if [ "$(settings get global wifi_on)" = "0" ]; then
+            svc wifi enable
+        fi
+        if [ "$(settings get global bluetooth_on)" = "0" ]; then
+            svc bluetooth enable
+        fi
+    fi
+    sleep 2
+done

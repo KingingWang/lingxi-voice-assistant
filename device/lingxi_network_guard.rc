@@ -1,0 +1,4 @@
+service lingxi_network_guard /vendor/bin/lingxi-network-guard
+    class late_start
+    user root
+    group root

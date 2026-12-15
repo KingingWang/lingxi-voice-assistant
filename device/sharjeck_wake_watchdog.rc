@@ -1,0 +1,4 @@
+service sharjeck_wake_watchdog /vendor/bin/sharjeck-wake-watchdog
+    class late_start
+    user root
+    group root

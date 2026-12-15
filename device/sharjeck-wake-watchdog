@@ -1,0 +1,22 @@
+#!/system/bin/sh
+
+PACKAGE_NAME=app.lingxi.assistant
+SERVICE_NAME=app.lingxi.assistant/.wake.WakeService
+service_counter=0
+
+while true; do
+    if [ "$(getprop sys.boot_completed)" = "1" ]; then
+        if [ "$(settings get global wifi_on)" = "0" ]; then
+            svc wifi enable
+        fi
+        if [ "$(settings get global bluetooth_on)" = "0" ]; then
+            svc bluetooth enable
+        fi
+        service_counter=$((service_counter + 1))
+        if [ "$service_counter" -ge 5 ]; then
+            cmd activity start-foreground-service --user 0 -n "$SERVICE_NAME" >/dev/null 2>&1
+            service_counter=0
+        fi
+    fi
+    sleep 2
+done

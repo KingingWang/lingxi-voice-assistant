@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">灵犀 AI 助手</string>
+    <string name="notification_channel">灵犀语音服务</string>
+</resources>

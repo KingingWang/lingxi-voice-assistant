@@ -1,0 +1,7 @@
+Lingxi Voice Assistant
+Copyright 2026 Lingxi Voice Assistant contributors
+
+Includes stock wake AIDL interfaces and a prompt-tone implementation derived from
+Sharjeck Wake Bridge (https://github.com/KingingWang/sharjeck-wake-bridge),
+Copyright 2026 Sharjeck Wake Bridge contributors, licensed under Apache License 2.0.
+See THIRD_PARTY_NOTICES.md.

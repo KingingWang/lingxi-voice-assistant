@@ -1,0 +1,147 @@
+#!/system/bin/sh
+# Fixed-command root bridge. No eval, no arbitrary arguments, no network, no radio controls.
+
+APP_GROUP_ID=__LINGXI_APP_GID__
+BRIDGE_DIR=/data/local/tmp/lingxi_screen_bridge
+mkdir -p "$BRIDGE_DIR"
+chown root:"$APP_GROUP_ID" "$BRIDGE_DIR"
+chmod 770 "$BRIDGE_DIR"
+rm -f "$BRIDGE_DIR"/*.request "$BRIDGE_DIR"/*.tmp \
+    "$BRIDGE_DIR"/*.done "$BRIDGE_DIR"/*.done.tmp "$BRIDGE_DIR"/*.cancel \
+    "$BRIDGE_DIR"/screen_*.png "$BRIDGE_DIR"/screen_*.jpg
+
+is_number() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -le 100000 ]
+}
+
+is_key() {
+    case "${1:-}" in
+        3|4|19|20|21|22|23|82|85|87|88|89|90|126|127) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_screenshot_path() {
+    case "${1:-}" in
+        /data/local/tmp/lingxi_screen_bridge/screen_*.jpg) ;;
+        *) return 1 ;;
+    esac
+    name=${1##*/}
+    [ "$1" = "$BRIDGE_DIR/$name" ] || return 1
+    case "$name" in
+        screen_*.jpg) ;;
+        *) return 1 ;;
+    esac
+    sequence=${name#screen_}
+    sequence=${sequence%.jpg}
+    case "$sequence" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+finish_request() {
+    response_tmp=$BRIDGE_DIR/$1.done.tmp
+    response=$BRIDGE_DIR/$1.done
+    rm -f "$response_tmp"
+    printf '%s\n' "$2" > "$response_tmp"
+    chown root:"$APP_GROUP_ID" "$response_tmp"
+    chmod 640 "$response_tmp"
+    mv "$response_tmp" "$response"
+}
+
+while true; do
+    # No command is in flight here. A marker also invalidates a not-yet-claimed request;
+    # never just delete the marker and then execute its request.
+    for cancellation in "$BRIDGE_DIR"/*.cancel; do
+        [ -f "$cancellation" ] || continue
+        filename=${cancellation##*/}
+        request_id=${filename%.cancel}
+        case "$request_id" in
+            ''|*[!0-9]*) rm -f "$cancellation"; continue ;;
+        esac
+        rm -f "$BRIDGE_DIR/$request_id.request" "$BRIDGE_DIR/$request_id.done" "$cancellation"
+    done
+    for request in "$BRIDGE_DIR"/*.request; do
+        [ -f "$request" ] || continue
+        filename=${request##*/}
+        request_id=${filename%.request}
+        case "$request_id" in
+            ''|*[!0-9]*) rm -f "$request"; continue ;;
+        esac
+        IFS= read -r command < "$request"
+        rm -f "$request"
+        if [ -f "$BRIDGE_DIR/$request_id.cancel" ]; then
+            rm -f "$BRIDGE_DIR/$request_id.cancel"
+            continue
+        fi
+        status=0
+        artifact_path=
+        set -f
+        set -- $command
+        set +f
+        case "${1:-} ${2:-}" in
+            'input tap')
+                if [ "$#" -eq 4 ] && is_number "$3" && is_number "$4"; then
+                    input tap "$3" "$4" >/dev/null 2>&1 || status=$?
+                else
+                    status=64
+                fi
+                ;;
+            'input swipe')
+                if [ "$#" -eq 7 ] && is_number "$3" && is_number "$4" \
+                        && is_number "$5" && is_number "$6" && is_number "$7"; then
+                    input swipe "$3" "$4" "$5" "$6" "$7" >/dev/null 2>&1 || status=$?
+                else
+                    status=64
+                fi
+                ;;
+            'input keyevent')
+                if [ "$#" -eq 3 ] && is_key "$3"; then
+                    input keyevent "$3" >/dev/null 2>&1 || status=$?
+                else
+                    status=64
+                fi
+                ;;
+            'screencap -j')
+                if [ "$#" -eq 3 ] && is_screenshot_path "$3"; then
+                    artifact_path=$3
+                    rm -f "$3"
+                    if screencap -j "$3" >/dev/null 2>&1; then
+                        chown root:"$APP_GROUP_ID" "$3"
+                        chmod 640 "$3"
+                        (sleep 30; rm -f "$3") >/dev/null 2>&1 &
+                    else
+                        status=$?
+                    fi
+                else
+                    status=64
+                fi
+                ;;
+            'rm -f')
+                if [ "$#" -eq 3 ] && is_screenshot_path "$3"; then
+                    rm -f "$3" || status=$?
+                else
+                    status=64
+                fi
+                ;;
+            *) status=64 ;;
+        esac
+        if [ -f "$BRIDGE_DIR/$request_id.cancel" ]; then
+            if [ -n "$artifact_path" ]; then rm -f "$artifact_path"; fi
+            rm -f "$BRIDGE_DIR/$request_id.cancel"
+            continue
+        fi
+        finish_request "$request_id" "$status"
+        # Close the small race where the app times out while done is being published.
+        if [ -f "$BRIDGE_DIR/$request_id.cancel" ]; then
+            rm -f "$BRIDGE_DIR/$request_id.done"
+            if [ -n "$artifact_path" ]; then rm -f "$artifact_path"; fi
+            rm -f "$BRIDGE_DIR/$request_id.cancel"
+        fi
+    done
+    sleep 0.05
+done

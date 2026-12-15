@@ -1,0 +1,18 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+.omx/
+.toolchain/
+*.iml
+*.jks
+*.keystore
+*.apk
+*.aab
+*.log
+keystore.properties
+secrets.properties
+.DS_Store
+
+# Local design notes and deployment backups are not published.
+docs/PLAN.md

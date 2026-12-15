@@ -1,0 +1,4 @@
+service lingxi_screen_bridge /vendor/bin/lingxi-screen-bridge
+    class late_start
+    user root
+    group root

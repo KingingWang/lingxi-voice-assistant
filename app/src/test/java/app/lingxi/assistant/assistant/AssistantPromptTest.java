@@ -1,0 +1,138 @@
+package app.lingxi.assistant.assistant;
+
+import org.junit.Test;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+
+import app.lingxi.assistant.prompt.PromptAssets;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+public final class AssistantPromptTest {
+    @Test public void videoPolicyPreventsDuplicateSearchAndLogin() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("例如“我想听周杰伦的晴天”"));
+        assertTrue(prompt.contains("禁止把歌曲指令改成“播放歌手+歌名”或“我想看”"));
+        assertTrue(prompt.contains("电影或者电视剧固定发送“我想看+片名”"));
+        assertTrue(prompt.contains("不能把“播放”“搜索”“我想看电影/电视剧”"));
+        assertTrue(prompt.contains("只有第一次仅打开影视首页"));
+        assertTrue(prompt.contains("不得重复发起搜索"));
+        assertTrue(prompt.contains("禁止猜坐标或点无关内容"));
+        assertTrue(prompt.contains("黑屏、缓冲、转圈、加载中或播放错误都不能说已播放"));
+        assertTrue(prompt.contains("不登录"));
+        assertTrue(prompt.contains("禁止重复点击同一结果"));
+        assertTrue(prompt.contains("点击预览画面进入全屏"));
+        assertTrue(prompt.contains("最多 5 次屏幕动作"));
+        assertTrue(prompt.contains("影视或戏曲看图流程的任务最多 40 秒"));
+        assertTrue(prompt.contains("喜欢京剧"));
+        assertTrue(prompt.contains("不自动调整媒体、夏杰播报或麦克风音量"));
+        assertTrue(prompt.contains("当前这句话里明确要求调音量"));
+    }
+
+    @Test public void promptCoversAllMajorSharjeckFeatures() {
+        String prompt = PromptTestFiles.systemPrompt();
+        for (String keyword : new String[]{
+                "打开", "退出应用", "全部应用", "主页", "返回", "菜单", "上下左右",
+                "播放", "暂停", "上一首", "下一首", "重播", "快进", "快退",
+                "音量加", "音量减", "音量调到X", "最大音量", "静音", "取消静音",
+                "系统设置", "声音设置", "显示设置", "语言设置", "日期", "输入法", "设备信息",
+                "文件管理", "本地视频", "相机", "日历", "系统清理",
+                "换台", "频道", "直播回看",
+                "搜索", "上一集", "下一集", "定位播放", "全屏", "退出全屏", "上一页",
+                "歌手", "排行榜", "热门", "最新", "收藏",
+                "原唱", "伴唱", "升降调", "恢复原调", "录音", "麦克风音量",
+                "天气", "翻译", "股票", "百科", "新闻", "单位换算", "成语",
+                "教育", "故事", "健身", "广场舞",
+                "购物", "智能家居", "菜谱", "通信", "票务", "导航", "游戏",
+                "顶部场景", "设备控制", "动态注册", "DEVICE_SCENE", "TOP_SCENE",
+                "KTV", "TRAINING", "EDUCATION",
+                "广告", "医疗"}) {
+            assertTrue("prompt missing: " + keyword, prompt.contains(keyword));
+        }
+    }
+
+    @Test public void promptNeverOffersToTurnOffConnectivity() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("不关闭或禁用 Wi-Fi、蓝牙、网络"));
+        assertTrue(prompt.contains("飞行模式"));
+        assertTrue(prompt.contains("恢复出厂"));
+        assertTrue(prompt.contains("这个我不能操作"));
+    }
+
+    @Test public void weatherWithoutCityUsesSharjeckDefault() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("用户没说城市时不要追问或自行添加城市"));
+        assertTrue(prompt.contains("由夏杰使用默认城市"));
+    }
+
+    @Test public void volumeNeverChangesAutomatically() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("不自动调整媒体、夏杰播报或麦克风音量"));
+        assertTrue(prompt.contains("只有用户在当前这句话里明确要求调音量"));
+    }
+
+    @Test public void mediaCommandsPreserveMusicMovieAndTelevisionTypes() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("我想听周杰伦的晴天"));
+        assertTrue(prompt.contains("我想听周杰伦的歌"));
+        assertTrue(prompt.contains("禁止改成“播放歌手+歌名”或“我想看”"));
+        assertTrue(prompt.contains("我想看电影片名"));
+        assertTrue(prompt.contains("我想看电视剧片名"));
+    }
+
+    @Test public void operaContentNeverUsesSharjeck() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("媒体内容里，夏杰只处理音乐和视频，不处理戏曲"));
+        assertTrue(prompt.contains("天气等其他夏杰能力不变"));
+        assertTrue(prompt.contains("禁止调用 `sharjeck_execute` 搜索或播放"));
+        assertTrue(prompt.contains("不要只打开应用首页就结束"));
+    }
+
+    @Test public void promptIsBoundedForLowLatency() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue("prompt too large: " + prompt.length(), prompt.length() < 20_000);
+        assertTrue(prompt.contains("每次唤醒只完成一个短任务"));
+        assertTrue(prompt.contains("最多 5 次屏幕动作"));
+        assertTrue(prompt.contains("中文口语"));
+    }
+
+    @Test public void dynamicSectionsAreRenderedExactlyOnce() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("影视仓"));
+        assertTrue(prompt.contains("喜欢京剧"));
+        assertFalse(prompt.contains(AssistantPrompt.SHARJECK_CAPABILITIES));
+        assertFalse(prompt.contains(AssistantPrompt.INSTALLED_APPS));
+        assertFalse(prompt.contains(AssistantPrompt.MEMORY));
+    }
+
+    @Test public void emptyDynamicSectionsUseSafeDefaults() {
+        String prompt = AssistantPrompt.build(
+                PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT),
+                PromptTestFiles.read(PromptAssets.SHARJECK_CAPABILITIES),
+                "", "");
+        assertTrue(prompt.contains("未读取"));
+        assertTrue(prompt.contains("无"));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void missingPlaceholderIsRejected() {
+        AssistantPrompt.build("只有静态规则", "夏杰能力", "应用", "记忆");
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void duplicatePlaceholderIsRejected() {
+        String template = PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT)
+                + "\n" + AssistantPrompt.MEMORY;
+        AssistantPrompt.build(template,
+                PromptTestFiles.read(PromptAssets.SHARJECK_CAPABILITIES), "应用", "记忆");
+    }
+
+    @Test public void promptReaderStripsBomAndSurroundingWhitespace() throws Exception {
+        String text = PromptAssets.read(new ByteArrayInputStream(
+                "\uFEFF\n# 标题\n".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("# 标题", text);
+    }
+}

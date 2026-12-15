@@ -1,0 +1,74 @@
+package app.lingxi.assistant.assistant;
+
+import app.lingxi.assistant.llm.ToolSpec;
+import app.lingxi.assistant.util.Json;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
+final class ToolSchemas {
+    private ToolSchemas() { }
+
+    static List<ToolSpec> baseTools() {
+        ArrayList<ToolSpec> tools = new ArrayList<>();
+        Map<String, Object> sharjeckProps = Json.obj();
+        sharjeckProps.put("text", schema("string", "交给夏杰识别并执行的完整中文指令"));
+        sharjeckProps.put("observe_after", schema("boolean",
+                "仅在影视搜索后需要继续看图选片时为 true，其他指令省略或 false"));
+        tools.add(new ToolSpec("sharjeck_execute",
+                "调用夏杰原生能力。戏曲搜索和播放禁止使用；返回只代表已发送，不代表执行成功。",
+                object(sharjeckProps, "text"), true));
+
+        Map<String, Object> observeProps = Json.obj();
+        tools.add(new ToolSpec("screen_observe",
+                "仅在尚未进入屏幕任务时请求画面；进入后每次模型请求会自动刷新截图，无需重复调用。",
+                object(observeProps)));
+
+        Map<String, Object> tapProps = Json.obj();
+        tapProps.put("node_id", schema("string", "优先使用本次截图中的节点编号"));
+        tapProps.put("x", schema("number", "无节点时使用的0-999横坐标"));
+        tapProps.put("y", schema("number", "无节点时使用的0-999纵坐标"));
+        tools.add(new ToolSpec("screen_tap",
+                "短点击。node_id与x/y二选一，优先node_id。",
+                object(tapProps), true));
+
+        Map<String, Object> swipeProps = Json.obj();
+        swipeProps.put("x1", schema("number", "起点0-999横坐标"));
+        swipeProps.put("y1", schema("number", "起点0-999纵坐标"));
+        swipeProps.put("x2", schema("number", "终点0-999横坐标"));
+        swipeProps.put("y2", schema("number", "终点0-999纵坐标"));
+        tools.add(new ToolSpec("screen_swipe", "一次短滑动。",
+                object(swipeProps, "x1", "y1", "x2", "y2"), true));
+
+        Map<String, Object> keyProps = Json.obj();
+        Map<String, Object> key = schema("string", "遥控器兜底按键");
+        key.put("enum", Arrays.asList("up", "down", "left", "right", "enter", "back",
+                "home", "menu", "play_pause", "play", "pause", "next", "previous",
+                "fast_forward", "rewind"));
+        keyProps.put("key", key);
+        tools.add(new ToolSpec("screen_key", "仅焦点导航或点击无效时使用。",
+                object(keyProps, "key"), true));
+
+        Map<String, Object> memoryProps = Json.obj();
+        memoryProps.put("text", schema("string", "用户明确表达的长期稳定偏好，80字以内"));
+        tools.add(new ToolSpec("memory_save",
+                "仅保存长期偏好；一次性请求、密码和敏感信息不得保存。",
+                object(memoryProps, "text")));
+        return tools;
+    }
+
+    private static Map<String, Object> schema(String type, String description) {
+        return Json.obj("type", type, "description", description);
+    }
+
+    private static Map<String, Object> object(Map<String, Object> properties,
+                                               String... required) {
+        Map<String, Object> object = Json.obj("type", "object", "properties", properties);
+        object.put("additionalProperties", false);
+        if (required.length > 0) object.put("required", Arrays.asList(required));
+        return object;
+    }
+}
