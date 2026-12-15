@@ -23,6 +23,16 @@ public final class ScreenPulse {
                 && Math.abs(firstY - secondY) <= SAME_TARGET_TOLERANCE;
     }
 
+    /**
+     * Whether a captured frame may still drive actions: node ids and normalized coordinates
+     * are only valid while the live window is the same package that produced the frame.
+     * An empty or unknown package always fails closed.
+     */
+    public static boolean isFrameUsable(String observedPackage, String currentPackage) {
+        return observedPackage != null && !observedPackage.isEmpty()
+                && observedPackage.equals(currentPackage);
+    }
+
     /** Per-task guard that stops a model from tapping an unchanged target again and again. */
     public static final class RepeatTapGuard {
         private boolean hasLast;

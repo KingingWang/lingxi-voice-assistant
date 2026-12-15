@@ -30,6 +30,7 @@ final class RootBridge {
     private final File directory;
     private final Object publishLock = new Object();
     private volatile long generation;
+    private volatile boolean closed;
     private File activeRequest;
     private File activeDone;
     private File activeArtifact;
@@ -42,17 +43,31 @@ final class RootBridge {
         this.directory = directory;
     }
 
+    /** The fixed bridge directory; exposed so diagnostics can report availability. */
+    static File defaultDirectory() {
+        return DEFAULT_DIRECTORY;
+    }
+
+    /** True when the bridge directory exists and this app may write requests into it. */
+    static boolean isAvailable(File directory) {
+        return directory != null && directory.isDirectory() && directory.canWrite();
+    }
+
     synchronized String run(String command, long timeoutMs) {
         return exchange(command, timeoutMs);
     }
 
     synchronized byte[] runScreenshot(String remotePath, long timeoutMs) {
+        long callGeneration = generation;
         File artifact = new File(remotePath);
         synchronized (publishLock) {
             activeArtifact = artifact;
         }
         try {
             exchange(RootCommands.screenshot(remotePath), timeoutMs);
+            // A new wake while the capture was in flight must not consume the stale
+            // artifact; checkCurrent throws before any bytes are read.
+            checkCurrent(callGeneration);
             return readBytes(artifact);
         } catch (IOException e) {
             throw new IllegalStateException("cannot read root bridge screenshot", e);
@@ -64,6 +79,11 @@ final class RootBridge {
     }
 
     private String exchange(String command, long timeoutMs) {
+        if (closed) {
+            // close() is terminal for this task's bridge: a queued or late call after a new
+            // wake must never publish, even when the generation was captured after close().
+            throw new CancelToken.CancelledException();
+        }
         long callGeneration = generation;
         long id = NEXT_ID.incrementAndGet();
         File request = new File(directory, id + ".request");
@@ -74,6 +94,9 @@ final class RootBridge {
         try {
             writeRequest(temporary, command);
             synchronized (publishLock) {
+                if (closed) {
+                    throw new CancelToken.CancelledException();
+                }
                 checkCurrent(callGeneration);
                 activeRequest = request;
                 activeDone = done;
@@ -117,6 +140,7 @@ final class RootBridge {
 
     /** Prevents a queued old-generation request from being published or acted upon. */
     void close() {
+        closed = true;
         synchronized (publishLock) {
             generation++;
             markCancelledIfClaimed();

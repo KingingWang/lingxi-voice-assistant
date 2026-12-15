@@ -61,4 +61,39 @@ public class ScreenSafetyTest {
             assertTrue(expected.getMessage().contains("not allowed"));
         }
     }
+
+    @Test public void credentialPromptsAreHardSensitiveWindowLevel() {
+        assertTrue(ScreenSafety.isHardSensitive("请输入密码"));
+        assertTrue(ScreenSafety.isHardSensitive("验证码"));
+        assertTrue(ScreenSafety.isHardSensitive("OTP"));
+        assertTrue(ScreenSafety.isHardSensitive("扫码登录"));
+        assertTrue(ScreenSafety.isHardSensitive("登录二维码"));
+        assertTrue(ScreenSafety.isHardSensitive("立即支付"));
+        assertTrue(ScreenSafety.isHardSensitive("授权确认"));
+        assertFalse("a bare login tab must not block the whole window",
+                ScreenSafety.isHardSensitive("登录"));
+        assertFalse(ScreenSafety.isHardSensitive("我不需要"));
+        assertFalse(ScreenSafety.isHardSensitive("关闭"));
+        assertFalse(ScreenSafety.isHardSensitive("播放"));
+        assertFalse(ScreenSafety.isHardSensitive(null));
+    }
+
+    @Test public void qrAndLoginTargetsAreNeverApproved() {
+        assertTrue(ScreenSafety.isSensitiveTarget("登录"));
+        assertTrue(ScreenSafety.isSensitiveTarget("二维码"));
+        assertTrue(ScreenSafety.isSensitiveTarget("刷新二维码"));
+        assertTrue(ScreenSafety.isSensitiveTarget("支付"));
+        assertFalse(ScreenSafety.isSensitiveTarget("我不需要"));
+        assertFalse(ScreenSafety.isSensitiveTarget("关闭"));
+        for (String target : new String[] {"登录", "登录二维码", "刷新二维码", "扫码", "支付"}) {
+            try {
+                ScreenSafety.checkTargetText(target);
+                fail("QR/login/payment target must be rejected: " + target);
+            } catch (ScreenSafety.ScreenSafetyException expected) {
+                // required
+            }
+        }
+        ScreenSafety.checkTargetText("我不需要");
+        ScreenSafety.checkTargetText("第03集");
+    }
 }

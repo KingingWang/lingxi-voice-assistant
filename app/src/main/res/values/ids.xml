@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="button_try_speech" type="id" />
+    <item name="button_diagnostics" type="id" />
+    <item name="button_settings" type="id" />
+</resources>

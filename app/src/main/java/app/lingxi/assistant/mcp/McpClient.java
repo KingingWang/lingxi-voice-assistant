@@ -27,6 +27,9 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class McpClient {
     public static final String PROTOCOL_2026_07_28 = "2026-07-28"; // Current published schema.
     public static final String PROTOCOL_2025_11_25 = "2025-11-25";
+    /** One MCP response body may not grow past this; oversized frames are protocol abuse. */
+    private static final int MAX_RESPONSE_CHARS = 1_000_000;
+    private static final int MAX_ERROR_DETAIL_CHARS = 200;
 
     private final McpConfig config;
     private final AtomicLong nextId = new AtomicLong(1);
@@ -63,14 +66,15 @@ public final class McpClient {
         Map<String, Object> params = Json.obj(
                 "protocolVersion", PROTOCOL_2026_07_28,
                 "capabilities", Json.obj(),
-                "clientInfo", Json.obj("name", "lingxi-voice-assistant", "version", "0.1.0"));
+                "clientInfo", Json.obj("name", "lingxi-voice-assistant", "version", "0.2.0"));
         Map<String, Object> response = rpc("initialize", params, token, timeoutMs);
         Object protocol = response.get("protocolVersion");
-        negotiatedProtocol = protocol instanceof String
-                && ((String) protocol).startsWith("2025-11-25")
-                ? PROTOCOL_2025_11_25 : PROTOCOL_2026_07_28;
+        if (!PROTOCOL_2025_11_25.equals(protocol) && !PROTOCOL_2026_07_28.equals(protocol)) {
+            throw new IOException("unsupported MCP protocol version");
+        }
+        negotiatedProtocol = (String) protocol;
         post(Json.obj("jsonrpc", "2.0", "method", "notifications/initialized"),
-                false, false, token, timeoutMs);
+                false, false, -1L, token, timeoutMs);
         initialized = true;
     }
 
@@ -113,8 +117,12 @@ public final class McpClient {
                 "name", remoteToolName,
                 "arguments", arguments == null ? Json.obj() : arguments);
         Map<String, Object> response = rpc("tools/call", params, token, timeoutMs);
+        boolean isError = Boolean.TRUE.equals(response.get("isError"));
         Object resultValue = response.get("content");
         if (!(resultValue instanceof List)) {
+            if (isError) {
+                throw new IOException("MCP tool error: " + bounded(Json.write(response)));
+            }
             return Json.write(response);
         }
         StringBuilder text = new StringBuilder();
@@ -128,6 +136,10 @@ public final class McpClient {
                     text.append(textValue);
                 }
             }
+        }
+        if (isError) {
+            throw new IOException("MCP tool error: "
+                    + bounded(text.length() == 0 ? Json.write(response) : text.toString()));
         }
         return text.length() == 0 ? Json.write(response) : text.toString();
     }
@@ -146,11 +158,12 @@ public final class McpClient {
         long id = nextId.getAndIncrement();
         Map<String, Object> request = Json.obj(
                 "jsonrpc", "2.0", "id", id, "method", method, "params", params);
-        return post(request, "initialize".equals(method), true, token, timeoutMs);
+        return post(request, "initialize".equals(method), true, id, token, timeoutMs);
     }
 
     private Map<String, Object> post(Map<String, Object> request, boolean initialize,
-                                     boolean expectResult, CancelToken token, long timeoutMs)
+                                     boolean expectResult, long expectedId,
+                                     CancelToken token, long timeoutMs)
             throws IOException {
         if (token != null) {
             token.check();
@@ -158,6 +171,9 @@ public final class McpClient {
         byte[] payload = Json.write(request).getBytes(StandardCharsets.UTF_8);
         HttpURLConnection connection = (HttpURLConnection)
                 new URL(config.getUrl()).openConnection();
+        // Never follow redirects automatically: a 3xx must not forward the Bearer token
+        // or the JSON-RPC body to a different URL.
+        connection.setInstanceFollowRedirects(false);
         if (token != null) {
             token.onAbort(connection::disconnect);
         }
@@ -176,6 +192,7 @@ public final class McpClient {
                 connection.setRequestProperty("Authorization", "Bearer " + config.getBearerToken());
             }
             try (OutputStream output = connection.getOutputStream()) {
+                if (token != null) token.check();
                 output.write(payload);
                 output.flush();
             }
@@ -185,7 +202,7 @@ public final class McpClient {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 String body = readQuietly(connection.getErrorStream());
-                throw new IOException("MCP HTTP " + status + ": " + body);
+                throw new IOException("MCP HTTP " + status + ": " + bounded(body));
             }
             if (!expectResult) {
                 return Json.obj();
@@ -195,7 +212,7 @@ public final class McpClient {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     connection.getInputStream(), StandardCharsets.UTF_8))) {
                 if (contentType != null && contentType.contains("text/event-stream")) {
-                    result = readSse(reader, token);
+                    result = readSse(reader, token, expectedId);
                 } else {
                     StringBuilder body = new StringBuilder();
                     String line;
@@ -203,9 +220,16 @@ public final class McpClient {
                         if (token != null) {
                             token.check();
                         }
+                        if (body.length() > MAX_RESPONSE_CHARS) {
+                            throw new IOException("MCP response exceeded the size limit");
+                        }
                         body.append(line);
                     }
-                    result = parseResponse(body.toString());
+                    result = parseResponse(body.toString(), expectedId);
+                    if (result == null) {
+                        throw new IOException(
+                                "MCP response did not match the current request");
+                    }
                 }
             }
             if (initialize) {
@@ -241,7 +265,7 @@ public final class McpClient {
         return value;
     }
 
-    private Map<String, Object> readSse(BufferedReader reader, CancelToken token)
+    private Map<String, Object> readSse(BufferedReader reader, CancelToken token, long expectedId)
             throws IOException {
         String line;
         StringBuilder data = new StringBuilder();
@@ -249,11 +273,18 @@ public final class McpClient {
             if (token != null) {
                 token.check();
             }
+            if (data.length() > MAX_RESPONSE_CHARS) {
+                throw new IOException("MCP response exceeded the size limit");
+            }
             if (line.isEmpty()) {
                 if (data.length() > 0) {
-                    // parseResponse already unwraps "result" and throws on "error",
-                    // so reaching here means this SSE event is the RPC response.
-                    return parseResponse(data.toString());
+                    // A null result means this event was a server notification or an
+                    // unrelated frame; keep reading until our response id arrives.
+                    Map<String, Object> matched = parseResponse(data.toString(), expectedId);
+                    data.setLength(0);
+                    if (matched != null) {
+                        return matched;
+                    }
                 }
                 continue;
             }
@@ -266,12 +297,20 @@ public final class McpClient {
             }
         }
         if (data.length() > 0) {
-            return parseResponse(data.toString());
+            Map<String, Object> matched = parseResponse(data.toString(), expectedId);
+            if (matched != null) {
+                return matched;
+            }
         }
         throw new IOException("MCP SSE stream ended without response");
     }
 
-    private static Map<String, Object> parseResponse(String body) throws IOException {
+    /**
+     * Unwraps one JSON-RPC frame. Returns {@code null} for frames that must be skipped:
+     * server notifications (they carry "method") and responses for other request ids.
+     */
+    private static Map<String, Object> parseResponse(String body, long expectedId)
+            throws IOException {
         try {
             Object parsed = Json.parse(body);
             if (!(parsed instanceof Map)) {
@@ -279,9 +318,15 @@ public final class McpClient {
             }
             @SuppressWarnings("unchecked")
             Map<String, Object> envelope = (Map<String, Object>) parsed;
+            if (envelope.containsKey("method")) {
+                return null;
+            }
+            if (!matchesId(envelope.get("id"), expectedId)) {
+                return null;
+            }
             if (envelope.containsKey("error")) {
                 Object error = envelope.get("error");
-                throw new IOException("MCP error: " + Json.write(error));
+                throw new IOException("MCP error: " + bounded(Json.write(error)));
             }
             Object result = envelope.get("result");
             if (!(result instanceof Map)) {
@@ -293,6 +338,26 @@ public final class McpClient {
         } catch (IllegalArgumentException e) {
             throw new IOException("bad MCP response: " + e.getMessage(), e);
         }
+    }
+
+    private static boolean matchesId(Object idValue, long expectedId) {
+        if (expectedId < 0L) {
+            return false;
+        }
+        if (idValue instanceof Number) {
+            return ((Number) idValue).doubleValue() == expectedId;
+        }
+        return idValue instanceof String
+                && ((String) idValue).equals(Long.toString(expectedId));
+    }
+
+    private static String bounded(String value) {
+        if (value == null) {
+            return "";
+        }
+        String flat = value.replaceAll("\\s+", " ").trim();
+        return flat.length() <= MAX_ERROR_DETAIL_CHARS
+                ? flat : flat.substring(0, MAX_ERROR_DETAIL_CHARS) + "…";
     }
 
     @SuppressWarnings("unchecked")

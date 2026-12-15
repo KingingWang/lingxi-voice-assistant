@@ -68,9 +68,7 @@ final class SharjeckSpeechRecognizer implements RecognitionListener {
     @Override
     public void onError(int error) {
         if (!active) return;
-        boolean retryable = error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                || error == SpeechRecognizer.ERROR_SERVER
-                || error == SpeechRecognizer.ERROR_AUDIO;
+        boolean retryable = AsrPolicy.isRetryable(error);
         callback.onRecognitionError(error, retryable);
     }
 

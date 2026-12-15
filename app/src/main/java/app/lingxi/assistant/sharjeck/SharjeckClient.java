@@ -11,8 +11,10 @@ import app.lingxi.assistant.safety.CommandSafety;
  * Single bridge to Sharjeck. Every command goes through {@link CommandSafety} first; there is
  * deliberately no raw send method, so neither the model nor an MCP tool can bypass the filter.
  *
- * <p>All sends report whether the Intent was accepted by Android, never whether Sharjeck
- * actually performed the action. The model must not claim success beyond "已发送".
+ * <p>All sends report whether Android actually resolved and accepted the Intent
+ * ({@code startService} returned a component), never whether Sharjeck performed the action.
+ * An unresolved target counts as "not delivered" so callers can give honest feedback.
+ * Command text and spoken answers are never written to logs.
  */
 public final class SharjeckClient {
     private static final String TAG = "LingxiSharjeck";
@@ -36,7 +38,11 @@ public final class SharjeckClient {
                     SharjeckCapabilities.COMPONENT_ASR_RESULT));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.putExtra(SharjeckCapabilities.EXTRA_ASR_RESULT, text);
-            context.startService(intent);
+            ComponentName started = context.startService(intent);
+            if (started == null) {
+                Log.w(TAG, "sharjeck command not delivered: service unresolved");
+                return false;
+            }
             Log.i(TAG, "sharjeck command sent");
             return true;
         } catch (CommandSafety.BlockedCommandException e) {
@@ -58,7 +64,11 @@ public final class SharjeckClient {
             intent.setPackage(SharjeckCapabilities.SHARJECK_PACKAGE);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.putExtra(SharjeckCapabilities.EXTRA_SPEECH_TEXT, sentence);
-            context.startService(intent);
+            ComponentName started = context.startService(intent);
+            if (started == null) {
+                Log.w(TAG, "sharjeck speech not delivered: service unresolved");
+                return false;
+            }
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "failed to send sharjeck speech", e);
@@ -74,7 +84,11 @@ public final class SharjeckClient {
                     SharjeckCapabilities.COMPONENT_SPEECH));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.putExtra("asr.audio", SharjeckCapabilities.EXTRA_SPEECH_CANCEL);
-            context.startService(intent);
+            ComponentName started = context.startService(intent);
+            if (started == null) {
+                Log.w(TAG, "sharjeck stop-speech not delivered: service unresolved");
+                return false;
+            }
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "failed to stop sharjeck speech", e);

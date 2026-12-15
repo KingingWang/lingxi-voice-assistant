@@ -22,4 +22,16 @@ public final class ContentRoutingTest {
         assertFalse(ContentRouting.isOperaRequest("打开戏曲多多"));
         assertTrue(ContentRouting.isOperaRequest("打开戏曲多多播放河南坠子"));
     }
+
+    @Test public void operaKnowledgeQuestionsDoNotForceTheVisualFlow() {
+        assertFalse(ContentRouting.isOperaRequest("豫剧起源于哪里"));
+        assertFalse(ContentRouting.isOperaRequest("京剧和豫剧有什么区别"));
+        assertFalse(ContentRouting.isOperaRequest("什么是黄梅戏"));
+    }
+
+    @Test public void politeOperaPlaybackRequestsStayOperaRouted() {
+        assertTrue(ContentRouting.isOperaRequest("能不能播放豫剧"));
+        assertTrue(ContentRouting.isOperaRequest("请帮我找一个京剧看看"));
+        assertTrue(ContentRouting.isOperaRequest("我想听豫剧呢"));
+    }
 }

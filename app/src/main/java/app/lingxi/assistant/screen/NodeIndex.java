@@ -90,9 +90,51 @@ public final class NodeIndex {
     }
 
     private final List<Node> nodes;
+    private final boolean coverageComplete;
+    private final boolean staticSensitiveText;
+    private final List<int[]> sensitiveRegions;
 
     public NodeIndex(List<Node> nodes) {
+        this(nodes, true, false, new ArrayList<int[]>());
+    }
+
+    public NodeIndex(List<Node> nodes, boolean coverageComplete, boolean staticSensitiveText,
+                     List<int[]> sensitiveRegions) {
         this.nodes = Collections.unmodifiableList(new ArrayList<>(nodes));
+        this.coverageComplete = coverageComplete;
+        this.staticSensitiveText = staticSensitiveText;
+        List<int[]> regions = new ArrayList<>();
+        if (sensitiveRegions != null) {
+            for (int[] region : sensitiveRegions) {
+                if (region != null && region.length == 4) {
+                    regions.add(region.clone());
+                }
+            }
+        }
+        this.sensitiveRegions = Collections.unmodifiableList(regions);
+    }
+
+    /** False when the traversal hit its node/visit/time caps: coordinate targets cannot be
+     *  verified against an unknown remainder, so coordinate actions must fail closed. */
+    public boolean isCoverageComplete() {
+        return coverageComplete;
+    }
+
+    /** True when any visited node (including non-clickable static labels) shows credential
+     *  content such as password or OTP text. */
+    public boolean hasStaticSensitiveText() {
+        return staticSensitiveText;
+    }
+
+    /** Whether a pixel point falls inside a login/QR/forbidden region collected during scan. */
+    public boolean isSensitivePoint(int pixelX, int pixelY) {
+        for (int[] region : sensitiveRegions) {
+            if (pixelX >= region[0] && pixelX <= region[2]
+                    && pixelY >= region[1] && pixelY <= region[3]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public List<Node> getNodes() {
@@ -152,8 +194,8 @@ public final class NodeIndex {
             }
         }
         if (networkDisk && dismiss != null) {
-            return "可选网盘登录弹窗：先用节点 " + dismiss.id + "（" + dismiss.text
-                    + "）关闭，不扫码，不点二维码。";
+            return "可选网盘登录弹窗：只用节点 " + dismiss.id + "（" + dismiss.text
+                    + "）关闭，不扫码，不点二维码，不登录；出现支付或授权要求时停止并告知用户。";
         }
         boolean episodes = false;
         boolean detailControls = false;

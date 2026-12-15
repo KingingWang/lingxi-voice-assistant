@@ -7,43 +7,78 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.Settings;
-import android.text.InputType;
-import android.view.ViewGroup;
+import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import app.lingxi.assistant.config.AppSettings;
-import app.lingxi.assistant.config.MemoryStore;
+import app.lingxi.assistant.ui.DiagnosticsView;
+import app.lingxi.assistant.ui.SettingsView;
+import app.lingxi.assistant.ui.TvUi;
 import app.lingxi.assistant.wake.WakeService;
 
-/** Small maintenance screen; normal use never needs to open this activity. */
+/**
+ * TV home for the assistant, per DESIGN.md information architecture.
+ *
+ * <p>Three screens share one activity: the daily home (status, wake phrase, examples,
+ * try-speech), family diagnostics, and family settings. Normal use never requires opening
+ * this activity; the home screen answers "can I use it, how, and what is broken" without
+ * exposing keys, JSON, or wake counters.
+ */
 public final class MainActivity extends Activity {
     private static final int REQUEST_RECORD_AUDIO = 100;
 
     private AppSettings settings;
-    private TextView statusText;
-    private EditText baseUrlInput;
-    private EditText modelInput;
-    private EditText apiKeyInput;
-    private EditText mcpInput;
+
+    private View homeScreen;
+    private DiagnosticsView diagnosticsView;
+    private SettingsView settingsView;
+
+    private TextView homeStatus;
+    private Button microphoneButton;
+    private Button trySpeechButton;
+    private Button diagnosticsButton;
+    private Button settingsButton;
+    private boolean permissionAsked;
+    private int lastFocusedId = View.NO_ID;
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            updateStatus();
+            updateHomeStatus();
+            if (diagnosticsView != null && diagnosticsView.getVisibility() == View.VISIBLE) {
+                diagnosticsView.refresh();
+            }
         }
     };
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Family screens can expose configuration state; keep them out of screenshots.
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE);
         settings = new AppSettings(this);
-        buildContentView();
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(TvUi.COLOR_BG);
+
+        homeScreen = buildHome();
+        diagnosticsView = new DiagnosticsView(this);
+        settingsView = new SettingsView(this);
+
+        root.addView(homeScreen, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(diagnosticsView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(settingsView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+        showHome();
     }
 
     @Override protected void onStart() {
@@ -58,9 +93,14 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (statusText == null) return;
-        updateStatus();
-        startWithPermission();
+        updateHomeStatus();
+        if (hasMicrophonePermission()) {
+            WakeService.start(this);
+        } else if (!permissionAsked) {
+            permissionAsked = true;
+            requestPermissions(
+                    new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_RECORD_AUDIO);
+        }
     }
 
     @Override protected void onStop() {
@@ -74,112 +114,141 @@ public final class MainActivity extends Activity {
         if (requestCode != REQUEST_RECORD_AUDIO) return;
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             WakeService.start(this);
-        } else {
-            statusText.setText("未获得录音权限，无法使用夏杰识别");
         }
+        updateHomeStatus();
     }
 
-    private void buildContentView() {
-        ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackgroundColor(Color.rgb(16, 20, 24));
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(48, 36, 48, 48);
-        scrollView.addView(content, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    @Override public void onBackPressed() {
+        if (homeScreen.getVisibility() != View.VISIBLE) {
+            showHome();
+            return;
+        }
+        super.onBackPressed();
+    }
 
-        TextView title = text("灵犀 AI 助手", 32, Color.WHITE);
-        content.addView(title);
-        statusText = text("服务正在启动", 20, Color.rgb(128, 203, 196));
-        statusText.setPadding(0, 20, 0, 24);
-        content.addView(statusText);
+    private View buildHome() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(TvUi.COLOR_BG);
+        LinearLayout content = TvUi.column(this);
+        int padH = TvUi.dp(this, 40);
+        int padV = TvUi.dp(this, 24);
+        content.setPadding(padH, padV, padH, padV);
+        content.setGravity(android.view.Gravity.CENTER);
+        scroll.setFillViewport(true);
 
-        baseUrlInput = input("API 地址，例如 https://api.example.com/v1",
-                settings.getBaseUrl(), false);
-        modelInput = input("模型名称", settings.getModel(), false);
-        apiKeyInput = input("API Key（仅保存在本机）", settings.getApiKey(), true);
-        mcpInput = input("MCP 配置 JSON（可选）", settings.getMcpJson(), false);
-        mcpInput.setMinLines(3);
-        mcpInput.setGravity(android.view.Gravity.TOP);
-        content.addView(baseUrlInput);
-        content.addView(modelInput);
-        content.addView(apiKeyInput);
-        content.addView(mcpInput);
+        content.addView(TvUi.text(this, "灵犀 · 语音助手", 34f, TvUi.COLOR_TEXT));
 
-        Button save = button("保存配置");
-        save.setOnClickListener(v -> {
-            settings.save(textOf(baseUrlInput), textOf(apiKeyInput),
-                    textOf(modelInput), textOf(mcpInput));
-            statusText.setText("配置已保存，下次唤醒生效");
+        homeStatus = TvUi.text(this, "服务正在启动", 24f, TvUi.COLOR_ACCENT);
+        homeStatus.setPadding(0, TvUi.dp(this, 16), 0, TvUi.dp(this, 8));
+        content.addView(homeStatus);
+
+        microphoneButton = TvUi.button(this, "允许使用麦克风");
+        microphoneButton.setVisibility(View.GONE);
+        microphoneButton.setOnClickListener(v -> {
+            permissionAsked = true;
+            requestPermissions(
+                    new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_RECORD_AUDIO);
         });
-        content.addView(save);
+        content.addView(microphoneButton, TvUi.fillMargin(this, 8));
 
-        Button accessibility = button("开启屏幕节点读取（无障碍）");
-        accessibility.setOnClickListener(v ->
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        content.addView(accessibility);
+        TextView wakeHint = TvUi.text(this, "请说：“你好灵犀”", 28f, TvUi.COLOR_TEXT);
+        wakeHint.setPadding(0, TvUi.dp(this, 24), 0, TvUi.dp(this, 8));
+        content.addView(wakeHint);
 
-        Button clearMemory = button("清空长期记忆");
-        clearMemory.setOnClickListener(v -> {
-            new MemoryStore(this).clear();
-            statusText.setText("长期记忆已清空");
+        TextView examples = TvUi.text(this, "试试说：“帮我暂停”  或  “回到主页”",
+                20f, TvUi.COLOR_MUTED);
+        examples.setGravity(android.view.Gravity.CENTER);
+        content.addView(examples, TvUi.fillMargin(this, 24));
+        LinearLayout actions = TvUi.row(this);
+        content.addView(actions, TvUi.fill());
+
+        trySpeechButton = TvUi.button(this, "试说一句");
+        trySpeechButton.setId(R.id.button_try_speech);
+        trySpeechButton.setOnClickListener(v -> {
+            if (!hasMicrophonePermission()) {
+                homeStatus.setText("需要麦克风权限才能使用语音");
+                homeStatus.setTextColor(TvUi.COLOR_WARN);
+                microphoneButton.setVisibility(View.VISIBLE);
+                return;
+            }
+            startService(new Intent(this, WakeService.class)
+                    .setAction(WakeService.ACTION_TRY_SPEECH));
+            homeStatus.setText("请说：“今天真好”");
+            homeStatus.setTextColor(TvUi.COLOR_ACCENT);
         });
-        content.addView(clearMemory);
-        setContentView(scrollView);
+        actions.addView(trySpeechButton, TvUi.weighted(1));
+
+        diagnosticsButton = TvUi.button(this, "检查设备");
+        diagnosticsButton.setId(R.id.button_diagnostics);
+        diagnosticsButton.setOnClickListener(v -> show(diagnosticsView));
+        LinearLayout.LayoutParams middle = TvUi.weighted(1);
+        middle.leftMargin = middle.rightMargin = TvUi.dp(this, 12);
+        actions.addView(diagnosticsButton, middle);
+
+        settingsButton = TvUi.button(this, "家人设置");
+        settingsButton.setId(R.id.button_settings);
+        settingsButton.setOnClickListener(v -> show(settingsView));
+        actions.addView(settingsButton, TvUi.weighted(1));
+
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        return scroll;
     }
 
-    private EditText input(String hint, String value, boolean password) {
-        EditText input = new EditText(this);
-        input.setHint(hint);
-        input.setHintTextColor(Color.GRAY);
-        input.setTextColor(Color.WHITE);
-        input.setTextSize(18);
-        input.setSingleLine(true);
-        input.setText(value);
-        if (password) {
-            input.setInputType(InputType.TYPE_CLASS_TEXT
-                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    private void showHome() {
+        homeScreen.setVisibility(View.VISIBLE);
+        diagnosticsView.setVisibility(View.GONE);
+        settingsView.setVisibility(View.GONE);
+        updateHomeStatus();
+        View restored = lastFocusedId == View.NO_ID
+                ? null : findViewById(lastFocusedId);
+        if (restored != null && restored.getVisibility() == View.VISIBLE) {
+            restored.requestFocus();
         } else {
-            input.setInputType(InputType.TYPE_CLASS_TEXT
-                    | InputType.TYPE_TEXT_VARIATION_URI);
-        }
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.bottomMargin = 12;
-        input.setLayoutParams(params);
-        return input;
-    }
-
-    private TextView text(String value, int size, int color) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextSize(size);
-        view.setTextColor(color);
-        return view;
-    }
-
-    private Button button(String value) {
-        Button button = new Button(this);
-        button.setText(value);
-        button.setTextSize(18);
-        button.setFocusable(true);
-        return button;
-    }
-
-    private void startWithPermission() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                == PackageManager.PERMISSION_GRANTED) {
-            WakeService.start(this);
-        } else {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_RECORD_AUDIO);
+            (hasMicrophonePermission() ? trySpeechButton : microphoneButton).requestFocus();
         }
     }
 
-    private void updateStatus() {
-        if (statusText != null) statusText.setText(WakeService.getStatus());
+    private void show(View screen) {
+        View focused = getCurrentFocus();
+        if (focused == trySpeechButton || focused == diagnosticsButton
+                || focused == settingsButton) {
+            lastFocusedId = focused.getId();
+        }
+        homeScreen.setVisibility(View.GONE);
+        diagnosticsView.setVisibility(screen == diagnosticsView ? View.VISIBLE : View.GONE);
+        settingsView.setVisibility(screen == settingsView ? View.VISIBLE : View.GONE);
+        if (screen == diagnosticsView) {
+            diagnosticsView.refresh();
+            diagnosticsView.requestFocus();
+        } else if (screen == settingsView) {
+            settingsView.refreshMemory();
+            settingsView.focusFirst();
+        }
     }
 
-    private static String textOf(EditText input) {
-        return input.getText().toString();
+    private void updateHomeStatus() {
+        if (homeStatus == null) return;
+        if (!hasMicrophonePermission()) {
+            homeStatus.setText("需要麦克风权限才能使用语音");
+            homeStatus.setTextColor(TvUi.COLOR_WARN);
+            microphoneButton.setVisibility(View.VISIBLE);
+            trySpeechButton.setEnabled(false);
+            return;
+        }
+        microphoneButton.setVisibility(View.GONE);
+        trySpeechButton.setEnabled(true);
+        String state = WakeService.getStatus();
+        if (state.startsWith("正在监听") || state.equals("正在等待唤醒")) {
+            state = !WakeService.isWakeConnected() ? "语音唤醒未连接，请检查设备"
+                    : settings.isModelConfigured() ? "可以叫我了" : "基础控制已就绪";
+        }
+        homeStatus.setText(state);
+        homeStatus.setTextColor(TvUi.COLOR_ACCENT);
+    }
+
+    private boolean hasMicrophonePermission() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
     }
 }

@@ -3,10 +3,12 @@ package app.lingxi.assistant.screen;
 import android.accessibilityservice.AccessibilityService;
 import android.graphics.Rect;
 import android.util.Log;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import app.lingxi.assistant.screen.NodeIndex.Node;
 
@@ -18,11 +20,19 @@ public final class ScreenAccessibilityService extends AccessibilityService {
     private static final int MAX_DEPTH = 18;
     private static final long OBSERVE_BUDGET_MS = 700L;
     private static final long LIVE_NODE_BUDGET_MS = 1_200L;
+    private static final int MAX_SENSITIVE_REGIONS = 24;
 
     private static volatile ScreenAccessibilityService instance;
 
+    /** Monotonic hint counter for window changes; used by bounded waits, never as authority. */
+    private static final AtomicLong WINDOW_CHANGE_SEQUENCE = new AtomicLong();
+
     public static ScreenAccessibilityService get() {
         return instance;
+    }
+
+    public static long windowChangeSequence() {
+        return WINDOW_CHANGE_SEQUENCE.get();
     }
 
     /** Returns the foreground package for the local screen safety policy. */
@@ -37,14 +47,33 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         }
     }
 
+    /** Stable id of the active window; -1 when the window is unknown. Observations bind to
+     *  package + window id so a dialog or page swap invalidates stale frames. */
+    public int currentWindowId() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return -1;
+        try {
+            return root.getWindowId();
+        } finally {
+            root.recycle();
+        }
+    }
+
     @Override public void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
         Log.i(TAG, "screen accessibility connected");
     }
 
-    @Override public void onAccessibilityEvent(android.view.accessibility.AccessibilityEvent event) {
-        // Events are intentionally ignored; every observation reads a fresh tree.
+    @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+        // Observations still read a fresh tree; the counter only lets bounded waits return
+        // early when the window actually changed instead of sleeping a fixed duration.
+        if (event == null) return;
+        int type = event.getEventType();
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                || type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            WINDOW_CHANGE_SEQUENCE.incrementAndGet();
+        }
     }
 
     @Override public void onInterrupt() {
@@ -64,16 +93,22 @@ public final class ScreenAccessibilityService extends AccessibilityService {
     public NodeIndex observeNodes(int width, int height) {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) {
-            return new NodeIndex(new ArrayList<>());
+            // Unknown window: no verifiable coverage, callers must fail closed.
+            return new NodeIndex(new ArrayList<Node>(), false, false, new ArrayList<int[]>());
         }
-        List<Node> nodes = new ArrayList<>();
+        Scan scan = new Scan();
+        int[] visited = new int[1];
+        long deadline = android.os.SystemClock.elapsedRealtime() + OBSERVE_BUDGET_MS;
         try {
-            collect(root, nodes, 0, width, height, new int[1],
-                    android.os.SystemClock.elapsedRealtime() + OBSERVE_BUDGET_MS);
+            collect(root, scan, 0, width, height, visited, deadline);
         } finally {
             root.recycle();
         }
-        return new NodeIndex(nodes);
+        boolean coverageComplete = !scan.incomplete && scan.nodes.size() < MAX_NODES
+                && visited[0] < MAX_VISITED_NODES
+                && android.os.SystemClock.elapsedRealtime() < deadline;
+        return new NodeIndex(scan.nodes, coverageComplete,
+                scan.staticSensitive, scan.sensitiveRegions);
     }
 
     /** Re-resolves a node and returns its live center, or null when it is gone. */
@@ -82,8 +117,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         if (node == null) {
             return null;
         }
-        ScreenSafety.checkNodeText(node.getText());
-        ScreenSafety.checkNodeText(node.getDescription());
+        // Target-level gate: QR/login/payment nodes are never approved even though the
+        // surrounding window passed the window-level scan.
+        ScreenSafety.checkTargetText(node.getText());
+        ScreenSafety.checkTargetText(node.getDescription());
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) {
             return null;
@@ -156,41 +193,63 @@ public final class ScreenAccessibilityService extends AccessibilityService {
                 && Math.abs(bounds.bottom - target.getBottom()) <= 24;
     }
 
-    private void collect(AccessibilityNodeInfo node, List<Node> nodes,
+    private void collect(AccessibilityNodeInfo node, Scan scan,
                          int depth, int width, int height, int[] visited, long deadline) {
-        if (node == null || nodes.size() >= MAX_NODES || depth > MAX_DEPTH
+        if (node == null || scan.nodes.size() >= MAX_NODES || depth > MAX_DEPTH
                 || visited[0] >= MAX_VISITED_NODES
                 || android.os.SystemClock.elapsedRealtime() >= deadline) {
+            scan.incomplete = true;
             return;
         }
         visited[0]++;
         // Screenshots already carry static text. The node side channel is only for actions;
-        // skipping duplicate static/child text avoids hundreds of binder calls on RN pages.
-        if (node.isClickable()) {
-            String text = node.getText() == null ? "" : node.getText().toString().trim();
-            String description = node.getContentDescription() == null
-                    ? "" : node.getContentDescription().toString().trim();
-            Rect bounds = new Rect();
-            node.getBoundsInScreen(bounds);
-            if (!bounds.isEmpty() && bounds.right > 0 && bounds.bottom > 0
-                    && bounds.left < width && bounds.top < height) {
-                nodes.add(new Node(nodes.size(), text, description,
-                        node.isClickable(), bounds.left, bounds.top, bounds.right, bounds.bottom));
+        // only clickable nodes are offered as targets, but every visited node's text is
+        // checked once so non-clickable password/OTP labels and login/QR regions are caught.
+        String text = node.getText() == null ? "" : node.getText().toString().trim();
+        String description = node.getContentDescription() == null
+                ? "" : node.getContentDescription().toString().trim();
+        if (node.isPassword() || ScreenSafety.isHardSensitive(text) || ScreenSafety.isHardSensitive(description)) {
+            scan.staticSensitive = true;
+        }
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        boolean onScreen = !bounds.isEmpty() && bounds.right > 0 && bounds.bottom > 0
+                && bounds.left < width && bounds.top < height;
+        if (onScreen && (ScreenSafety.isSensitiveTarget(text)
+                        || ScreenSafety.isSensitiveTarget(description))) {
+            if (scan.sensitiveRegions.size() >= MAX_SENSITIVE_REGIONS) {
+                scan.staticSensitive = true;
+                return;
             }
+            scan.sensitiveRegions.add(new int[]{
+                    bounds.left, bounds.top, bounds.right, bounds.bottom});
+        }
+        if (node.isClickable() && onScreen) {
+            scan.nodes.add(new Node(scan.nodes.size(), text, description,
+                    true, bounds.left, bounds.top, bounds.right, bounds.bottom));
         }
         int childCount = node.getChildCount();
-        for (int i = 0; i < childCount && nodes.size() < MAX_NODES
+        for (int i = 0; i < childCount && scan.nodes.size() < MAX_NODES
                 && visited[0] < MAX_VISITED_NODES
                 && android.os.SystemClock.elapsedRealtime() < deadline; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) {
+                scan.incomplete = true;
                 continue;
             }
             try {
-                collect(child, nodes, depth + 1, width, height, visited, deadline);
+                collect(child, scan, depth + 1, width, height, visited, deadline);
             } finally {
                 child.recycle();
             }
         }
+    }
+
+    /** One traversal accumulates targets, sensitive regions and the static-text flag. */
+    private static final class Scan {
+        final List<Node> nodes = new ArrayList<>();
+        final List<int[]> sensitiveRegions = new ArrayList<>();
+        boolean staticSensitive;
+        boolean incomplete;
     }
 }

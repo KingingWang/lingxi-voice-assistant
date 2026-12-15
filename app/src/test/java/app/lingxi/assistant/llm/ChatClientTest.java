@@ -150,6 +150,153 @@ public final class ChatClientTest {
         assertEquals(3, requests.get());
     }
 
+    @Test
+    public void truncatedStreamNeverYieldsExecutableToolCalls() throws IOException {
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            response.beginStream(200, "text/event-stream");
+            Object toolDelta = Json.obj("index", 0, "id", "c1", "function", Json.obj(
+                    "name", "screen_key", "arguments", "{\"key\":\"back\"}"));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj("tool_calls",
+                            Collections.singletonList(toolDelta)))))));
+            response.finishChunked();
+        })) {
+            ChatClient client = new ChatClient(server.baseUrl(), "secret");
+            try {
+                client.stream(Collections.emptyList(), Collections.emptyList(),
+                        "ds-v4f", null, 5_000L);
+                fail("a stream without finish_reason or [DONE] must not produce a response");
+            } catch (ChatClient.ProtocolException expected) {
+                assertTrue(expected.getMessage().contains("completion"));
+            }
+        }
+    }
+
+    @Test
+    public void invalidToolArgumentsAreRejectedAsProtocolError() throws IOException {
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            response.beginStream(200, "text/event-stream");
+            Object toolDelta = Json.obj("index", 0, "id", "c1", "function", Json.obj(
+                    "name", "screen_key", "arguments", "{\"key\":"));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj("tool_calls",
+                            Collections.singletonList(toolDelta)))))));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj(), "finish_reason", "tool_calls")))));
+            response.writeChunk("data: [DONE]\n\n");
+            response.finishChunked();
+        })) {
+            ChatClient client = new ChatClient(server.baseUrl(), "secret");
+            try {
+                client.stream(Collections.emptyList(), Collections.emptyList(),
+                        "ds-v4f", null, 5_000L);
+                fail("invalid tool-call arguments must not produce a response");
+            } catch (ChatClient.ProtocolException expected) {
+                assertTrue(expected.getMessage().contains("arguments"));
+            }
+        }
+    }
+
+    @Test
+    public void lengthTruncationWithToolCallsIsRejected() throws IOException {
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            response.beginStream(200, "text/event-stream");
+            Object toolDelta = Json.obj("index", 0, "id", "c1", "function", Json.obj(
+                    "name", "screen_key", "arguments", "{\"key\":\"back\"}"));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj("tool_calls",
+                            Collections.singletonList(toolDelta)))))));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj(), "finish_reason", "length")))));
+            response.writeChunk("data: [DONE]\n\n");
+            response.finishChunked();
+        })) {
+            ChatClient client = new ChatClient(server.baseUrl(), "secret");
+            try {
+                client.stream(Collections.emptyList(), Collections.emptyList(),
+                        "ds-v4f", null, 5_000L);
+                fail("finish_reason=length with tool calls must not execute");
+            } catch (ChatClient.ProtocolException expected) {
+                assertTrue(expected.getMessage().contains("truncated"));
+            }
+        }
+    }
+
+    @Test
+    public void malformedEventsAreSkippedWhenTheStreamCompletes() throws IOException {
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            response.beginStream(200, "text/event-stream");
+            response.writeChunk("data: {not valid json\n\n");
+            response.writeChunk("data:\n\n");
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj("content", "ok"))))));
+            response.writeChunk("data: [DONE]\n\n");
+            response.finishChunked();
+        })) {
+            ChatClient client = new ChatClient(server.baseUrl(), "secret");
+            ChatResponse response = client.stream(Collections.emptyList(),
+                    Collections.emptyList(), "ds-v4f", null, 5_000L);
+            assertEquals("ok", response.getContent());
+        }
+    }
+
+    @Test
+    public void retriesRecheckPermissionBeforeUploading() throws IOException {
+        AtomicInteger checks = new AtomicInteger();
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) ->
+                response.beginFixed(503, "application/json", 0))) {
+            ChatClient client = new ChatClient(server.baseUrl(), "test");
+            org.junit.Assert.assertThrows(SecurityException.class, () ->
+                    client.stream(Collections.emptyList(), Collections.emptyList(),
+                            "test", new CancelToken(), 5000L, () -> {
+                                if (checks.incrementAndGet() == 2) throw new SecurityException();
+                            }));
+            assertEquals(2, checks.get());
+        }
+    }
+
+    @Test
+    public void authenticationErrorsAreNotRetried() throws IOException {
+        AtomicInteger requests = new AtomicInteger();
+        String body = "{\"error\":\"invalid api key\"}";
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            requests.incrementAndGet();
+            response.beginFixed(401, "application/json", body.getBytes().length);
+            response.writeBody(body);
+        })) {
+            ChatClient client = new ChatClient(server.baseUrl(), "secret");
+            try {
+                client.stream(Collections.emptyList(), Collections.emptyList(),
+                        "ds-v4f", null, 5_000L);
+                fail("HTTP 401 must fail");
+            } catch (ChatClient.HttpStatusException expected) {
+                assertEquals(401, expected.getStatus());
+            }
+        }
+        assertEquals("401 must not be retried", 1, requests.get());
+    }
+
+    @Test
+    public void redirectsAreNotFollowed() throws IOException {
+        AtomicInteger requests = new AtomicInteger();
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            requests.incrementAndGet();
+            response.setHeader("Location", "/attacker-controlled");
+            response.beginFixed(302, "text/plain", 0);
+        })) {
+            ChatClient client = new ChatClient(server.baseUrl(), "secret");
+            try {
+                client.stream(Collections.emptyList(), Collections.emptyList(),
+                        "ds-v4f", null, 5_000L);
+                fail("HTTP 302 must surface instead of being followed");
+            } catch (ChatClient.HttpStatusException expected) {
+                assertEquals(302, expected.getStatus());
+            }
+        }
+        assertEquals("credentials must not be forwarded to a redirect target",
+                1, requests.get());
+    }
+
     private static String sse(Object event) {
         return "data: " + Json.write(event) + "\n\n";
     }

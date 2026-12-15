@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Fake adb for sandbox-testing deploy.sh/rollback.sh. NEVER talks to a real device.
+#
+# Environment:
+# - FAKE_DEV      required; directory holding the simulated device state
+# - FAKE_ADB_LOG  optional; every invocation is appended here (one line, "$*")
+# - FAKE_FAIL_ON  optional; ERE — any adb invocation whose full command line matches
+#                 fails with exit 1 (used to simulate mid-deploy failures)
+#
+# Device state layout under $FAKE_DEV:
+# - prop/model, prop/sdk, prop/uid, prop/fingerprint, prop/appgid
+# - pkg/<package>/{path,base.apk,versioncode,signature}
+# - disabled/<package>/   (packages removed with `pm uninstall --user 0`)
+# - vendor/...            (mirrors /vendor)
+# - tmp/...               (mirrors /data/local/tmp)
+# - settings/<key>        (secure settings values)
+set -u
+
+DEV="${FAKE_DEV:?FAKE_DEV not set}"
+LOG="${FAKE_ADB_LOG:-/dev/null}"
+
+dev_file() { printf '%s%s' "$DEV" "$1"; }
+
+fail_on() {
+  [ -n "${FAKE_FAIL_ON:-}" ] || return 1
+  printf '%s' "$1" | grep -Eq "$FAKE_FAIL_ON"
+}
+
+simulate_copies() {
+  # Simulates every `cp /data/local/tmp/X /vendor/Y` whose staged source exists, then
+  # every `rm -f /vendor/Y` that was not the target of a successful copy. This mirrors
+  # the if/else compounds used by the rollback restore command.
+  local cmd="$1" src dst s f
+  local copied="$DEV/.copied.$$"
+  rm -f "$copied"
+  while read -r src dst; do
+    [ -n "${src:-}" ] && [ -n "${dst:-}" ] || continue
+    s="$DEV/tmp/$(basename "$src")"
+    [ -f "$s" ] || continue
+    f="$(dev_file "$dst")"
+    mkdir -p "$(dirname "$f")"
+    cp "$s" "$f" || { rm -f "$copied"; return 1; }
+    printf '%s\n' "$dst" >> "$copied"
+  done < <(printf '%s' "$cmd" | grep -o 'cp /data/local/tmp/[^ ;]* /vendor/[^ ;]*' | awk '{print $2, $3}')
+  while read -r dst; do
+    [ -n "${dst:-}" ] || continue
+    if [ -f "$copied" ] && grep -Fxq "$dst" "$copied"; then continue; fi
+    rm -f "$(dev_file "$dst")"
+  done < <(printf '%s' "$cmd" | grep -o 'rm -f /vendor/[^ ;]*' | awk '{print $3}')
+  rm -f "$copied"
+  return 0
+}
+
+run_shell() {
+  local cmd="$1" key pkg f value
+  if fail_on "$cmd"; then return 1; fi
+  if printf '%s' "$cmd" | grep -q 'cp /data/local/tmp/'; then
+    simulate_copies "$cmd"
+    return $?
+  fi
+  if printf '%s' "$cmd" | grep -q 'grep -F -x .*tvbox-background-whitelist.conf'; then
+    pkg="$(printf '%s' "$cmd" | sed -n "s/.*grep -F -x '\([^']*\)'.*/\1/p")"
+    f="$DEV/vendor/etc/tvbox-background-whitelist.conf"
+    if [ -n "$pkg" ] && ! grep -Fxq "$pkg" "$f" 2>/dev/null; then
+      printf '%s\n' "$pkg" >> "$f"
+    fi
+    return 0
+  fi
+  case "$cmd" in
+    'getprop '*)
+      key="${cmd#getprop }"
+      case "$key" in
+        ro.product.model) cat "$DEV/prop/model" 2>/dev/null || true ;;
+        ro.build.version.sdk) cat "$DEV/prop/sdk" 2>/dev/null || true ;;
+        ro.build.fingerprint) cat "$DEV/prop/fingerprint" 2>/dev/null || true ;;
+      esac
+      return 0 ;;
+    'id -u')
+      cat "$DEV/prop/uid" 2>/dev/null || return 1 ;;
+    'pm path '*)
+      pkg="${cmd#pm path }"
+      if [ -f "$DEV/pkg/$pkg/path" ]; then
+        printf 'package:%s\n' "$(cat "$DEV/pkg/$pkg/path")"
+      fi
+      return 0 ;;
+    'dumpsys package '*)
+      pkg="${cmd#dumpsys package }"
+      if [ -d "$DEV/pkg/$pkg" ]; then
+        printf 'Packages:\n  Package [%s]:\n    versionCode=%s minSdk=24 targetSdk=28\n    signatures=PackageSignatures{f00 [%s]}\n' \
+          "$pkg" "$(cat "$DEV/pkg/$pkg/versioncode" 2>/dev/null)" "$(cat "$DEV/pkg/$pkg/signature" 2>/dev/null)"
+        if [ -f "$DEV/pkg/$pkg/grants" ]; then cat "$DEV/pkg/$pkg/grants"; fi
+      else
+        printf 'Unable to find package: %s\n' "$pkg"
+      fi
+      return 0 ;;
+    'stat -c %g '*)
+      cat "$DEV/prop/appgid" 2>/dev/null || return 1 ;;
+    'cat /vendor/'*|'cat /data/'*)
+      f="$(dev_file "${cmd#cat }")"
+      [ -f "$f" ] || return 1
+      cat "$f" ;;
+    'settings get secure '*)
+      key="${cmd#settings get secure }"
+      f="$DEV/settings/$key"
+      if [ -f "$f" ]; then cat "$f"; else printf 'null\n'; fi
+      return 0 ;;
+    'settings put secure '*)
+      set -- $cmd
+      key="$4"
+      shift 4
+      value="${*:-}"
+      mkdir -p "$DEV/settings"
+      printf '%s\n' "$value" > "$DEV/settings/$key"
+      return 0 ;;
+    'pm uninstall '*)
+      set -- $cmd
+      pkg="${@: -1}"
+      if [ -d "$DEV/pkg/$pkg" ]; then
+        mkdir -p "$DEV/disabled"
+        mv "$DEV/pkg/$pkg" "$DEV/disabled/$pkg"
+      fi
+      printf 'Success\n'
+      return 0 ;;
+    'pm grant '*)
+      set -- $cmd
+      pkg="$3"
+      mkdir -p "$DEV/pkg/$pkg"
+      printf '    android.permission.RECORD_AUDIO: granted=true\n' >> "$DEV/pkg/$pkg/grants"
+      return 0 ;;
+    'cmd package install-existing '*)
+      pkg="${cmd#cmd package install-existing }"
+      if [ -d "$DEV/disabled/$pkg" ]; then
+        mkdir -p "$DEV/pkg"
+        mv "$DEV/disabled/$pkg" "$DEV/pkg/$pkg"
+        return 0
+      fi
+      printf 'Package %s not found\n' "$pkg" >&2
+      return 1 ;;
+    'pm install '*)
+      set -- $cmd
+      local apkpath
+      apkpath="${@: -1}"
+      case "$apkpath" in
+        /data/local/tmp/*) f="$DEV/tmp/${apkpath#/data/local/tmp/}" ;;
+        *) f="$(dev_file "$apkpath")" ;;
+      esac
+      [ -f "$f" ] || return 1
+      pkg=app.lingxi.assistant
+      mkdir -p "$DEV/pkg/$pkg"
+      cp "$f" "$DEV/pkg/$pkg/base.apk"
+      printf '/data/app/%s/base.apk\n' "$pkg" > "$DEV/pkg/$pkg/path"
+      printf 'Success\n'
+      return 0 ;;
+    'rm -f /data/local/tmp/'*)
+      # Really delete staged temp files so stale-content tests are meaningful.
+      set -- $cmd
+      shift 2
+      local tok tf rel
+      for tok in "$@"; do
+        case "$tok" in
+          /data/local/tmp/*)
+            rel="${tok#/data/local/tmp/}"
+            rel="${rel%;}"
+            tf="$DEV/tmp/$rel"
+            rm -f "$tf" 2>/dev/null || true
+            ;;
+        esac
+      done
+      return 0 ;;
+    *)
+      return 0 ;;
+  esac
+}
+
+printf '%s\n' "$*" >> "$LOG"
+if fail_on "$*"; then exit 1; fi
+
+args=("$@")
+i=0
+case "${args[0]:-}" in
+  connect) exit 0 ;;
+esac
+while [ "$i" -lt "${#args[@]}" ] && [ "${args[$i]}" = "-s" ]; do
+  i=$((i + 2))
+done
+verb="${args[$i]:-}"
+i=$((i + 1))
+rest=()
+if [ "$i" -lt "${#args[@]}" ]; then rest=("${args[@]:$i}"); fi
+
+case "$verb" in
+  get-state)
+    printf 'device\n' ;;
+  install)
+    apk=""
+    for a in ${rest[@]+"${rest[@]}"}; do
+      case "$a" in -*) ;; *) apk="$a" ;; esac
+    done
+    [ -n "$apk" ] && [ -f "$apk" ] || { printf 'adb: failed to read %s\n' "$apk" >&2; exit 1; }
+    pkg=app.lingxi.assistant
+    mkdir -p "$DEV/pkg/$pkg"
+    cp "$apk" "$DEV/pkg/$pkg/base.apk"
+    printf '/data/app/%s/base.apk\n' "$pkg" > "$DEV/pkg/$pkg/path"
+    [ -f "$DEV/pkg/$pkg/versioncode" ] || printf '1\n' > "$DEV/pkg/$pkg/versioncode"
+    [ -f "$DEV/pkg/$pkg/signature" ] || printf 'aaaa1111\n' > "$DEV/pkg/$pkg/signature"
+    printf 'Success\n' ;;
+  uninstall)
+    pkg="${rest[0]:-}"
+    [ -n "$pkg" ] && rm -rf "$DEV/pkg/$pkg"
+    printf 'Success\n' ;;
+  pull)
+    remote="${rest[0]:-}"
+    dest="${rest[1]:-}"
+    [ -n "$remote" ] && [ -n "$dest" ] || exit 1
+    found=1
+    for pdir in "$DEV"/pkg/* "$DEV"/disabled/*; do
+      [ -d "$pdir" ] || continue
+      if [ "$(cat "$pdir/path" 2>/dev/null)" = "$remote" ] && [ -f "$pdir/base.apk" ]; then
+        cp "$pdir/base.apk" "$dest"
+        found=0
+        break
+      fi
+    done
+    [ "$found" = "0" ] || { printf 'adb: error: remote object does not exist\n' >&2; exit 1; } ;;
+  push)
+    src="${rest[0]:-}"
+    dst="${rest[1]:-}"
+    [ -n "$src" ] && [ -n "$dst" ] || exit 1
+    if [ -f "$src" ]; then
+      mkdir -p "$DEV/tmp"
+      cp "$src" "$DEV/tmp/$(basename "$dst")"
+    elif [ -d "$src" ]; then
+      mkdir -p "$(dev_file "$dst")"
+    else
+      printf 'adb: error: cannot stat %s\n' "$src" >&2
+      exit 1
+    fi ;;
+  shell)
+    run_shell "${rest[*]:-}"
+    exit $? ;;
+  *)
+    exit 0 ;;
+esac

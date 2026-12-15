@@ -5,19 +5,36 @@ plugins {
 android {
     namespace 'app.lingxi.assistant'
     compileSdk 35
+    buildToolsVersion '35.0.0'
 
     defaultConfig {
         applicationId 'app.lingxi.assistant'
         minSdk 24
         targetSdk 28
-        versionCode 1
-        versionName '0.1.0'
+        versionCode 2
+        versionName '0.2.0'
+    }
+
+    def signingVars = ['LINGXI_KEYSTORE', 'LINGXI_STORE_PASSWORD', 'LINGXI_KEY_ALIAS', 'LINGXI_KEY_PASSWORD']
+    def hasSigningKey = signingVars.any { System.getenv(it) }
+    if (hasSigningKey && !signingVars.every { System.getenv(it) }) {
+        throw new GradleException("Incomplete Lingxi release signing configuration")
+    }
+    signingConfigs {
+        if (hasSigningKey) {
+            household {
+                storeFile file(System.getenv('LINGXI_KEYSTORE'))
+                storePassword System.getenv('LINGXI_STORE_PASSWORD')
+                keyAlias System.getenv('LINGXI_KEY_ALIAS')
+                keyPassword System.getenv('LINGXI_KEY_PASSWORD')
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig hasSigningKey ? signingConfigs.household : signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }

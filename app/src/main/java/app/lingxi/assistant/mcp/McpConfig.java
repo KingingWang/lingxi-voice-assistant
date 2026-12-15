@@ -70,14 +70,21 @@ public final class McpConfig {
         }
         for (Object item : (List<?>) parsed) {
             if (!(item instanceof Map)) {
-                continue;
+                throw new IllegalArgumentException("expected MCP endpoint");
             }
             Map<?, ?> map = (Map<?, ?>) item;
+            if (!(map.get("name") instanceof String) || !(map.get("url") instanceof String)
+                    || (map.containsKey("token") && !(map.get("token") instanceof String))) {
+                throw new IllegalArgumentException("invalid MCP endpoint");
+            }
             Set<String> allow = new LinkedHashSet<>();
             Object allowValue = map.get("allow");
             if (allowValue instanceof List) {
                 for (Object tool : (List<?>) allowValue) {
-                    allow.add(String.valueOf(tool));
+                    if (!(tool instanceof String) || ((String) tool).trim().isEmpty()) {
+                        throw new IllegalArgumentException("invalid allowed tool");
+                    }
+                    allow.add((String) tool);
                 }
             }
             configs.add(new McpConfig(

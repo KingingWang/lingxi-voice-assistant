@@ -14,7 +14,7 @@
 
 ## 第二层：应用内恢复
 
-`ConnectivityGuard` 只包含开启逻辑，没有任何关闭方法。它读取 `WifiManager` 与 `BluetoothAdapter` 状态，发现关闭立即恢复。应用进程被杀后这一层失效，因此需要第三层。
+`WakeService` 启动 `wake/NetworkGuard`，监听广播并定期读取 `WifiManager` 与 `BluetoothAdapter` 状态，发现关闭尝试恢复。应用进程被杀后这一层失效，因此需要第三层。
 
 ## 第三层：独立 Root 守护
 

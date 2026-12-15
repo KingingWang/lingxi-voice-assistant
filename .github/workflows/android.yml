@@ -19,3 +19,5 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - name: Test, lint, and build
         run: ./gradlew testDebugUnitTest lintRelease assembleRelease
+      - name: Exercise deployment and rollback with a simulated box
+        run: bash scripts/tests/run_fake_adb_tests.sh

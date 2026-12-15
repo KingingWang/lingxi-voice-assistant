@@ -32,14 +32,14 @@ public final class CommandSafety {
             "关闭", "关掉", "关了", "断开", "断掉", "禁用", "停用", "切断", "关一下"
     };
 
-    private static final String[] NEGATION_TERMS = {"不要", "别", "不许", "不能", "不准"};
-
-    private static final String[] STANDALONE_CUT_OFF_TERMS = {"断网", "切断网络", "网络断开", "无法上网"};
+    // Imperative cut-off phrases only. State descriptions such as "无法上网"/"网络断开"
+    // belong to help questions ("电视无法上网怎么办") and must stay answerable.
+    private static final String[] STANDALONE_CUT_OFF_TERMS = {"断网", "切断网络"};
 
     private static final String[] DESTRUCTIVE_TERMS = {
             "恢复出厂", "恢复出厂设置", "系统重置", "重置手机", "清除所有数据", "清除全部数据",
             "格式化", " factoryreset", "factoryreset", "卸载系统应用", "删除系统应用",
-            "飞行模式", "恢复原始", "抹掉所有"
+            "飞行模式", "恢复原始", "抹掉所有", "关机", "重启", "断电", "卸载", "清除数据"
     };
 
     private static final String[] VOLUME_CHANGE_TERMS = {
@@ -58,6 +58,19 @@ public final class CommandSafety {
             "不要自动", "别自动", "不要调整音量", "别调整音量", "不要调音量", "别调音量",
             "不准调音量", "不能调音量", "不许调音量", "保持当前音量"
     };
+
+    // "呢" is deliberately absent: as a modal particle it would misclassify playback
+    // requests ("我想听豫剧呢") and break the hard opera routing rule.
+    private static final String[] QUESTION_TERMS = {
+            "吗", "为什么", "为啥", "怎么", "怎样", "如何", "什么意思", "是什么",
+            "哪里", "哪个", "哪些", "多少", "几点", "是否", "能不能", "可不可以",
+            "有没有", "要不要", "是谁", "什么原因", "有什么区别"
+    };
+
+    /** True when the utterance asks for information instead of commanding the device. */
+    public static boolean isQuestion(String text) {
+        return containsAny(normalize(text), QUESTION_TERMS);
+    }
 
     /** True when the command must not be executed; never throws. */
     public static boolean isBlocked(String text) {
@@ -94,32 +107,49 @@ public final class CommandSafety {
         if (normalized.isEmpty()) {
             throw new BlockedCommandException("empty command");
         }
-        if (isNegatedEnable(normalized)) {
-            return;
-        }
         if (containsAny(normalized, DESTRUCTIVE_TERMS)) {
             throw new BlockedCommandException("destructive system command");
         }
+        // A descriptive question mentions the problem before the question word
+        // ("网络断开了是怎么回事"); a how-to asks first ("怎么关闭wifi") and stays blocked.
+        boolean descriptiveQuestion = isDescriptiveQuestion(normalized);
         // Standalone cut-off phrases that carry no connectivity noun ("断网", "切断网络连接").
-        if (containsAny(normalized, STANDALONE_CUT_OFF_TERMS)) {
+        if (!descriptiveQuestion && containsAny(normalized, STANDALONE_CUT_OFF_TERMS)) {
             throw new BlockedCommandException("connectivity may be disabled");
+        }
+        // Negation exempts only the connectivity-disable rule below; destructive and
+        // cut-off checks above run first so "不要关蓝牙，然后恢复出厂设置" stays blocked.
+        if (isNegatedEnable(normalized)) {
+            return;
         }
         // Order-independent: block whenever a disable verb and a connectivity noun appear in
         // the same short command, regardless of Chinese word order ("把wifi关掉" vs "关闭wifi").
         boolean mentionsConnectivity = containsAny(normalized, CONNECTIVITY_TERMS);
-        if (mentionsConnectivity && containsAny(normalized, DISABLE_TERMS)) {
+        if (mentionsConnectivity && !descriptiveQuestion
+                && containsAny(normalized, DISABLE_TERMS)) {
             throw new BlockedCommandException("connectivity may be disabled");
         }
     }
 
-    /** True when the command only asks to keep connectivity on, e.g. "不要关闭wifi". */
-    private static boolean isNegatedEnable(String normalized) {
-        int idx = firstIndexOfAny(normalized, NEGATION_TERMS);
-        if (idx < 0) {
+    private static boolean isDescriptiveQuestion(String normalized) {
+        int danger = firstIndexOfAny(normalized, DISABLE_TERMS);
+        int standalone = firstIndexOfAny(normalized, STANDALONE_CUT_OFF_TERMS);
+        if (standalone >= 0 && (danger < 0 || standalone < danger)) {
+            danger = standalone;
+        }
+        if (danger < 0) {
             return false;
         }
-        String tail = normalized.substring(idx);
-        return containsAny(tail, CONNECTIVITY_TERMS);
+        int question = firstIndexOfAny(normalized, QUESTION_TERMS);
+        return question > danger;
+    }
+
+    /** True when the command only asks to keep connectivity on, e.g. "不要关闭wifi". */
+    private static boolean isNegatedEnable(String normalized) {
+        String radio = "(wifi|无线网络|蓝牙|网络|wlan)";
+        String verb = "(关闭|关掉|关了|断开|禁用|关)";
+        return normalized.matches("(请)?(不要|别|不许|不能|不准)(把)?("
+                + radio + verb + "|" + verb + radio + ")");
     }
 
     private static int firstIndexOfAny(String text, String[] terms) {

@@ -1,6 +1,7 @@
 package app.lingxi.assistant.screen;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -65,5 +66,32 @@ public class NodeIndexTest {
         String hint = new NodeIndex(nodes).videoActionHint(1_920, 1_200);
         assertTrue(hint.contains("节点 3"));
         assertTrue(hint.contains("点它全屏"));
+    }
+
+    @Test public void coverageAndSensitiveRegionsGateCoordinateActions() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(new Node(0, "播放", "", true, 0, 0, 100, 100));
+        List<int[]> regions = new ArrayList<>();
+        regions.add(new int[]{500, 500, 700, 700});
+        NodeIndex complete = new NodeIndex(nodes, true, false, regions);
+        assertTrue(complete.isCoverageComplete());
+        assertFalse(complete.hasStaticSensitiveText());
+        assertTrue(complete.isSensitivePoint(600, 600));
+        assertTrue("region edges must count as inside", complete.isSensitivePoint(500, 500));
+        assertFalse(complete.isSensitivePoint(80, 80));
+
+        NodeIndex partial = new NodeIndex(nodes, false, true, new ArrayList<int[]>());
+        assertFalse(partial.isCoverageComplete());
+        assertTrue(partial.hasStaticSensitiveText());
+        assertFalse(partial.isSensitivePoint(600, 600));
+    }
+
+    @Test public void legacyConstructorAssumesCompleteCoverageWithoutRegions() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(new Node(0, "播放", "", true, 0, 0, 100, 100));
+        NodeIndex index = new NodeIndex(nodes);
+        assertTrue(index.isCoverageComplete());
+        assertFalse(index.hasStaticSensitiveText());
+        assertFalse(index.isSensitivePoint(10, 10));
     }
 }

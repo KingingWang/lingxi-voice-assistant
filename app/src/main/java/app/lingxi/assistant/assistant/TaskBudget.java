@@ -1,32 +1,30 @@
 package app.lingxi.assistant.assistant;
 
+import app.lingxi.assistant.screen.ScreenBudget;
+
 final class TaskBudget {
-    static final long DURATION_MS = 20_000L;
-    static final long VIDEO_DURATION_MS = 40_000L;
-    static final int MAX_SCREEN_ACTIONS = 5;
+    static final long DURATION_MS = ScreenBudget.DURATION_MS;
+    static final long VIDEO_DURATION_MS = ScreenBudget.VIDEO_DURATION_MS;
+    static final int MAX_SCREEN_ACTIONS = ScreenBudget.MAX_ACTIONS;
     static final int MAX_MCP_CALLS = 3;
 
-    private final long startedAtMs;
-    private volatile long durationMs = DURATION_MS;
-    private int screenActions;
+    private final ScreenBudget screen;
     private int mcpCalls;
 
     TaskBudget(long startedAtMs) {
-        this.startedAtMs = startedAtMs;
+        screen = new ScreenBudget(startedAtMs);
     }
 
     long remainingMs(long nowMs) {
-        return Math.max(0L, startedAtMs + durationMs - nowMs);
+        return screen.remainingMs(nowMs);
     }
 
     void extendForVideo() {
-        durationMs = VIDEO_DURATION_MS;
+        screen.extendForVideo();
     }
 
     boolean tryScreenAction(long nowMs) {
-        if (remainingMs(nowMs) <= 0L || screenActions >= MAX_SCREEN_ACTIONS) return false;
-        screenActions++;
-        return true;
+        return screen.tryAction(nowMs);
     }
 
     boolean tryMcpCall(long nowMs) {

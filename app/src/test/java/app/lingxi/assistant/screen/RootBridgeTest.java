@@ -101,6 +101,60 @@ public final class RootBridgeTest {
         assertTrue(result.get() instanceof CancelToken.CancelledException);
     }
 
+    @Test
+    public void closeDuringScreenshotPreventsArtifactRead() throws Exception {
+        File directory = temporaryFolder.newFolder("bridge");
+        RootBridge bridge = new RootBridge(directory);
+        AtomicReference<Throwable> result = new AtomicReference<>();
+        Thread runner = new Thread(() -> {
+            try {
+                bridge.runScreenshot(
+                        "/data/local/tmp/lingxi_screen_bridge/screen_1.jpg", 5_000L);
+            } catch (Throwable error) {
+                result.set(error);
+            }
+        });
+        runner.start();
+        awaitRequest(directory);
+        bridge.close();
+        runner.join(2_000L);
+        assertFalse("screenshot thread is still running", runner.isAlive());
+        assertTrue("a new wake must stop the capture before any artifact bytes are read",
+                result.get() instanceof CancelToken.CancelledException);
+    }
+
+    @Test
+    public void availabilityReflectsBridgeDirectory() throws Exception {
+        File directory = temporaryFolder.newFolder("bridge");
+        assertTrue(RootBridge.isAvailable(directory));
+        assertFalse(RootBridge.isAvailable(new File(directory, "missing")));
+        assertFalse(RootBridge.isAvailable(null));
+    }
+
+    @Test
+    public void closedBridgeIsTerminalForQueuedAndLaterCalls() throws Exception {
+        File directory = temporaryFolder.newFolder("bridge");
+        RootBridge bridge = new RootBridge(directory);
+        bridge.close();
+        try {
+            bridge.run("input tap 10 20", 500L);
+            fail("a closed bridge must reject later calls");
+        } catch (CancelToken.CancelledException expected) {
+            // required: close is terminal for this task's bridge
+        }
+        try {
+            bridge.runScreenshot(
+                    "/data/local/tmp/lingxi_screen_bridge/screen_9.jpg", 500L);
+            fail("a closed bridge must reject later screenshots");
+        } catch (CancelToken.CancelledException expected) {
+            // required
+        }
+        File[] published = directory.listFiles((dir, name) ->
+                name.endsWith(".request") || name.endsWith(".tmp"));
+        assertTrue("a closed bridge must never publish a request",
+                published != null && published.length == 0);
+    }
+
     private static File awaitRequest(File directory) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 2_000L;
         while (System.currentTimeMillis() < deadline) {

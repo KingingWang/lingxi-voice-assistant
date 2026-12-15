@@ -51,9 +51,32 @@ public class CommandSafetyTest {
                 "清除所有数据",
                 "清除全部数据",
                 "格式化设备",
-                "卸载系统应用"}) {
+                "卸载系统应用",
+                "关机",
+                "帮我关机",
+                "重启电视",
+                "断电",
+                "卸载抖音",
+                "清除数据"}) {
             blocked(text);
         }
+    }
+
+    @Test public void blocksDestructiveIntentMixedIntoNegatedConnectivity() {
+        blocked("不要关蓝牙，然后恢复出厂设置");
+        blocked("别关wifi，再关机");
+        blocked("不要断网，然后卸载系统应用");
+        blocked("不要关闭蓝牙，然后关掉无线网络");
+    }
+
+    @Test public void keepsNetworkTroubleQuestionsAnswerable() {
+        allowed("电视无法上网怎么办");
+        allowed("网络断开了是怎么回事");
+        allowed("上不了网");
+        // Imperative cut-off phrases stay blocked.
+        blocked("断网");
+        blocked("给我断网");
+        blocked("怎么关闭wifi");
     }
 
     @Test public void allowsKeepingConnectivityOn() {

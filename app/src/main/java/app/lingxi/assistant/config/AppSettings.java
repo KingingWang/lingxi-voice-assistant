@@ -3,6 +3,16 @@ package app.lingxi.assistant.config;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.net.URI;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+
+import app.lingxi.assistant.mcp.McpConfig;
+import app.lingxi.assistant.safety.CommandSafety;
+import app.lingxi.assistant.util.Json;
+
 /** Local-only application settings. Secrets are never written to logs. */
 public final class AppSettings {
     public static final String DEFAULT_BASE_URL = "";
@@ -13,6 +23,47 @@ public final class AppSettings {
     private static final String KEY_API_KEY = "api_key";
     private static final String KEY_MODEL = "model";
     private static final String KEY_MCP = "mcp_json";
+    private static final String KEY_SCOPE = "memory_scope";
+    private static final String KEY_SCREEN = "screen_enabled";
+    private static final String KEY_FAVORITES = "favorites";
+
+    /** Capture all settings together at wake time, before any recognition/network delay. */
+    public static final class Snapshot {
+        public final String url, key, model, mcp, scope;
+        public final boolean screenEnabled;
+        public final Map<String, String> favorites;
+
+        public Snapshot(Map<String, ?> data) {
+            url = value(data, KEY_BASE_URL, DEFAULT_BASE_URL);
+            key = value(data, KEY_API_KEY, "");
+            model = value(data, KEY_MODEL, DEFAULT_MODEL);
+            mcp = value(data, KEY_MCP, "");
+            scope = value(data, KEY_SCOPE, "");
+            screenEnabled = Boolean.TRUE.equals(data.get(KEY_SCREEN));
+            Map<String, String> entries = new LinkedHashMap<>();
+            try {
+                for (Map.Entry<String, Object> item : Json.parseObject(
+                        value(data, KEY_FAVORITES, "{}")).entrySet()) {
+                    if (item.getValue() instanceof String) {
+                        entries.put(item.getKey(), (String) item.getValue());
+                    }
+                }
+            } catch (IllegalArgumentException ignored) {
+                entries.clear();
+            }
+            favorites = Collections.unmodifiableMap(entries);
+        }
+
+        public boolean configured() {
+            return !url.isEmpty() && validationError(url, key, model, "",
+                    Collections.emptyMap()).isEmpty();
+        }
+
+        private static String value(Map<String, ?> data, String key, String fallback) {
+            Object value = data.get(key);
+            return value instanceof String ? ((String) value).trim() : fallback;
+        }
+    }
 
     private final SharedPreferences preferences;
 
@@ -38,16 +89,82 @@ public final class AppSettings {
     }
 
     public boolean isModelConfigured() {
-        return !getBaseUrl().isEmpty() && !getApiKey().isEmpty() && !getModel().isEmpty();
+        return snapshot().configured();
     }
 
-    public void save(String baseUrl, String apiKey, String model, String mcpJson) {
-        preferences.edit()
+    public Snapshot snapshot() {
+        return new Snapshot(preferences.getAll());
+    }
+
+    public boolean isScreenEnabled() {
+        return preferences.getBoolean(KEY_SCREEN, false);
+    }
+
+    public Map<String, String> getFavorites() {
+        return snapshot().favorites;
+    }
+
+    public boolean save(String baseUrl, String apiKey, String model, String mcpJson,
+                        boolean screenEnabled, Map<String, String> favorites) {
+        if (!validationError(baseUrl, apiKey, model, mcpJson, favorites).isEmpty()) return false;
+        Snapshot old = snapshot();
+        boolean changed = !old.url.equals(baseUrl.trim()) || !old.key.equals(apiKey.trim());
+        return preferences.edit()
                 .putString(KEY_BASE_URL, baseUrl.trim())
                 .putString(KEY_API_KEY, apiKey.trim())
                 .putString(KEY_MODEL, model.trim())
-                .putString(KEY_MCP, mcpJson == null ? "" : mcpJson.trim())
-                .apply();
+                .putString(KEY_MCP, mcpJson.trim())
+                .putBoolean(KEY_SCREEN, screenEnabled)
+                .putString(KEY_FAVORITES, Json.write(favorites))
+                .putString(KEY_SCOPE, changed ? UUID.randomUUID().toString() : old.scope)
+                .commit();
+    }
+
+    public static String validationError(String baseUrl, String apiKey, String model, String mcpJson,
+                                         Map<String, String> favorites) {
+        if (!baseUrl.trim().isEmpty() || !apiKey.trim().isEmpty()) {
+            if (!secureAddress(baseUrl.trim())) return "请填写有效的 HTTPS 模型地址";
+            if (apiKey.trim().isEmpty() || !validToken(apiKey.trim())) return "请检查模型密钥";
+            if (model.trim().isEmpty()) return "请填写模型名称";
+        }
+        if (!mcpJson.trim().isEmpty()) {
+            try {
+                for (McpConfig server : McpConfig.parseList(mcpJson)) {
+                    if (!secureAddress(server.getUrl()) || !validToken(server.getBearerToken())
+                            || server.getName().isEmpty() || server.getAllowedTools().isEmpty()) {
+                        return "请检查扩展名称、HTTPS 地址、令牌及允许的工具";
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                return "扩展配置格式有误";
+            }
+        }
+        if (favorites.size() > 3) return "最多添加三个常用名称";
+        for (Map.Entry<String, String> entry : favorites.entrySet()) {
+            String command = entry.getValue();
+            if (entry.getKey().trim().isEmpty() || entry.getKey().length() > 20
+                    || !command.matches("((打开|切换到)[\\p{L}\\p{N} .+_-]{1,40}|播放[\\p{L}\\p{N} .+_-]{1,40}(频道|台))")
+                    || command.matches(".*(然后|并且|接着|再|关闭|音量|静音|卸载|重置|蓝牙|无线网络|支付|登录).*")
+                    || CommandSafety.isBlocked(command)) {
+                return "常用名称仅支持打开应用或切换频道";
+            }
+        }
+        return "";
+    }
+
+    private static boolean validToken(String value) {
+        return value.matches("[!-~]{0,4096}");
+    }
+
+    public static boolean secureAddress(String address) {
+        try {
+            URI url = URI.create(address);
+            return "https".equalsIgnoreCase(url.getScheme()) && url.getHost() != null
+                    && url.getRawUserInfo() == null && url.getRawFragment() == null
+                    && url.getRawQuery() == null && url.getPort() != 0 && url.getPort() <= 65535;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private String value(String key, String fallback) {

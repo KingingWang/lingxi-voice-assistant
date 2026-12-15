@@ -39,4 +39,14 @@ public final class ScreenPulseTest {
         assertTrue(ScreenPulse.SCREENSHOT_REUSE_WINDOW_MS >= 500L);
         assertTrue(ScreenPulse.SCREENSHOT_REUSE_WINDOW_MS <= 1_000L);
     }
+
+    @Test public void frameBindingRequiresSameKnownWindow() {
+        assertTrue(ScreenPulse.isFrameUsable("com.example.video", "com.example.video"));
+        assertFalse(ScreenPulse.isFrameUsable("com.example.video", "com.android.settings"));
+        assertFalse("unknown window must fail closed",
+                ScreenPulse.isFrameUsable("com.example.video", ""));
+        assertFalse(ScreenPulse.isFrameUsable("", "com.example.video"));
+        assertFalse(ScreenPulse.isFrameUsable(null, "com.example.video"));
+        assertFalse(ScreenPulse.isFrameUsable("com.example.video", null));
+    }
 }

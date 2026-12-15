@@ -16,7 +16,8 @@ public final class AssistantPromptTest {
         String prompt = PromptTestFiles.systemPrompt();
         assertTrue(prompt.contains("例如“我想听周杰伦的晴天”"));
         assertTrue(prompt.contains("禁止把歌曲指令改成“播放歌手+歌名”或“我想看”"));
-        assertTrue(prompt.contains("电影或者电视剧固定发送“我想看+片名”"));
+        assertTrue(prompt.contains("类型不明确才用“我想看片名”"));
+        assertTrue(prompt.contains("每次最多调用一个本轮提供的工具"));
         assertTrue(prompt.contains("不能把“播放”“搜索”“我想看电影/电视剧”"));
         assertTrue(prompt.contains("只有第一次仅打开影视首页"));
         assertTrue(prompt.contains("不得重复发起搜索"));
