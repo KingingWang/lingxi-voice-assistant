@@ -5,55 +5,92 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
-import java.util.Arrays;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.Collections;
+import java.util.List;
 
 public class ConversationHistoryTest {
-    @Test public void retainsOnlyTwoCompletedTurns() {
+    @Test public void retainsUpToTenCompletedTurns() {
         ConversationHistory history = new ConversationHistory();
-        history.add("一", "甲");
-        history.add("二", "乙");
-        history.add("三", "丙");
-        assertEquals(2, history.snapshot().size());
-        assertEquals("二", history.snapshot().get(0).user);
-        assertEquals("三", history.snapshot().get(1).user);
+        for (int i = 1; i <= 12; i++) {
+            history.add("用户" + i, "助手" + i);
+        }
+        List<ConversationHistory.Turn> snapshot = history.snapshot();
+        assertEquals(10, snapshot.size());
+        assertEquals("用户3", snapshot.get(0).user);
+        assertEquals("助手3", snapshot.get(0).assistant);
+        assertEquals("用户12", snapshot.get(9).user);
+        assertEquals("助手12", snapshot.get(9).assistant);
     }
 
-    @Test public void retainsToolCallsAndResultsForTheNextTask() {
+    @Test public void truncatesEachMessageOfAPairWithoutDroppingThePair() {
         ConversationHistory history = new ConversationHistory();
-        Map<String, Object> user = message("user", "今天天气");
-        Map<String, Object> assistant = message("assistant", "");
-        assistant.put("tool_calls", Arrays.asList(new LinkedHashMap<String, Object>() {{
-            put("id", "call-1");
-            put("type", "function");
-        }}));
-        Map<String, Object> tool = message("tool", "测试市今天晴，最高8℃，最低1℃。");
-        tool.put("tool_call_id", "call-1");
-        history.add(Arrays.asList(user, assistant, tool, message("assistant", "测试市今天晴。")));
-
+        history.add(repeat("啊", 250), repeat("好", 300));
         ConversationHistory.Turn turn = history.snapshot().get(0);
-        assertEquals(4, turn.messages.size());
-        assertEquals("assistant", turn.messages.get(1).get("role"));
-        assertEquals("tool", turn.messages.get(2).get("role"));
-        assertEquals("call-1", turn.messages.get(2).get("tool_call_id"));
-        assertEquals("测试市今天晴，最高8℃，最低1℃。", turn.messages.get(2).get("content"));
-        assertEquals("测试市今天晴。", turn.assistant);
+        assertEquals(200, turn.user.codePointCount(0, turn.user.length()));
+        assertEquals(240, turn.assistant.codePointCount(0, turn.assistant.length()));
     }
 
-    @Test public void storedMessagesAreFrozenAgainstLaterMutation() {
+    @Test public void truncationCountsCodePointsNotUtf16Units() {
         ConversationHistory history = new ConversationHistory();
-        Map<String, Object> user = message("user", "查新闻");
-        history.add(Arrays.asList(user, message("assistant", "好的")));
-        user.put("content", "被修改");
-        assertEquals("查新闻", history.snapshot().get(0).messages.get(0).get("content"));
-        assertTrue(history.snapshot().get(0).messages.get(0).containsKey("role"));
+        // U+1F600 is one code point but two UTF-16 units; 210 of them exceed the cap.
+        history.add(repeat("\uD83D\uDE00", 210), "ok");
+        String user = history.snapshot().get(0).user;
+        assertEquals(200, user.codePointCount(0, user.length()));
+        assertEquals(400, user.length());
+        assertTrue(user.endsWith("\uD83D\uDE00"));
     }
 
-    private static Map<String, Object> message(String role, String content) {
-        Map<String, Object> message = new LinkedHashMap<>();
-        message.put("role", role);
-        message.put("content", content);
-        return message;
+    @Test public void evictsOldestWholePairsAboveTotalCharBudget() {
+        ConversationHistory history = new ConversationHistory();
+        // Each pair holds exactly 200 + 240 = 440 code points; ten pairs are 4400 > 4000.
+        for (int i = 1; i <= 10; i++) {
+            history.add(i + repeat("啊", 199), i + repeat("好", 239));
+        }
+        List<ConversationHistory.Turn> snapshot = history.snapshot();
+        // 9 pairs (3960) fit the 4000 budget; the oldest complete pair is evicted.
+        assertEquals(9, snapshot.size());
+        assertEquals("2" + repeat("啊", 199), snapshot.get(0).user);
+        int total = 0;
+        for (ConversationHistory.Turn turn : snapshot) {
+            total += turn.user.codePointCount(0, turn.user.length())
+                    + turn.assistant.codePointCount(0, turn.assistant.length());
+        }
+        assertTrue(total <= 4000);
+    }
+
+    @Test public void rejectsNullAndBlankInputOnEitherSide() {
+        ConversationHistory history = new ConversationHistory();
+        history.add(null, "助手");
+        history.add("用户", null);
+        history.add("   ", "助手");
+        history.add("用户", "");
+        history.add("用户", "   ");
+        assertEquals(0, history.snapshot().size());
+        history.add("用户", "助手");
+        assertEquals(1, history.snapshot().size());
+    }
+
+    @Test public void clearEmptiesHistory() {
+        ConversationHistory history = new ConversationHistory();
+        history.add("用户", "助手");
+        history.clear();
+        assertEquals(Collections.emptyList(), history.snapshot());
+    }
+
+    private static String repeat(String unit, int times) {
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < times; i++) {
+            builder.append(unit);
+        }
+        return builder.toString();
+    }
+
+    @Test public void snapshotIsIndependentOfLaterChanges() {
+        ConversationHistory history = new ConversationHistory();
+        history.add("查新闻", "好的");
+        List<ConversationHistory.Turn> snapshot = history.snapshot();
+        history.clear();
+        assertEquals("查新闻", snapshot.get(0).user);
+        assertEquals("好的", snapshot.get(0).assistant);
     }
 }

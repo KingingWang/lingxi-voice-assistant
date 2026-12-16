@@ -21,3 +21,5 @@ jobs:
         run: ./gradlew testDebugUnitTest lintRelease assembleRelease
       - name: Exercise deployment and rollback with a simulated box
         run: bash scripts/tests/run_fake_adb_tests.sh
+      - name: Exercise the screenshot FIFO with a simulated producer
+        run: bash scripts/tests/test_screen_stream.sh

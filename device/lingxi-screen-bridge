@@ -1,14 +1,41 @@
 #!/system/bin/sh
 # Fixed-command root bridge. No eval, no arbitrary arguments, no network, no radio controls.
+#
+# `capture stream` only starts screencap with stdout bound to a verified pipe. The app
+# owns the reader; root owns the FIFO directory, bounded writer and cleanup.
 
 APP_GROUP_ID=__LINGXI_APP_GID__
 BRIDGE_DIR=/data/local/tmp/lingxi_screen_bridge
-mkdir -p "$BRIDGE_DIR"
-chown root:"$APP_GROUP_ID" "$BRIDGE_DIR"
-chmod 770 "$BRIDGE_DIR"
+STREAM_DIR=/data/local/tmp/lingxi_screen_stream
+STREAM_TIMEOUT=5
+umask 077
+case "$APP_GROUP_ID" in ''|*[!0-9]*) exit 64 ;; esac
+[ ! -L "$BRIDGE_DIR" ] && [ ! -L "$STREAM_DIR" ] || exit 65
+mkdir -p "$BRIDGE_DIR" "$STREAM_DIR" || exit 65
+chown root:"$APP_GROUP_ID" "$BRIDGE_DIR" "$STREAM_DIR" || exit 65
+chmod 770 "$BRIDGE_DIR" || exit 65
+# Only root can create, replace or unlink a FIFO. The app can open a known name.
+chmod 710 "$STREAM_DIR" || exit 65
 rm -f "$BRIDGE_DIR"/*.request "$BRIDGE_DIR"/*.tmp \
     "$BRIDGE_DIR"/*.done "$BRIDGE_DIR"/*.done.tmp "$BRIDGE_DIR"/*.cancel \
     "$BRIDGE_DIR"/screen_*.png "$BRIDGE_DIR"/screen_*.jpg
+rm -f "$STREAM_DIR"/*.fifo "$STREAM_DIR"/*.done.tmp
+
+writer=
+fifo=
+stop_writer() {
+    if [ -n "$writer" ]; then
+        # Also interrupts a blocked open when a reader never arrived.
+        kill -9 "$writer" 2>/dev/null
+        wait "$writer" 2>/dev/null
+        writer=
+    fi
+    if [ -n "$fifo" ]; then
+        rm -f "$fifo"
+        fifo=
+    fi
+}
+trap 'stop_writer; exit 0' TERM INT HUP
 
 is_number() {
     case "${1:-}" in
@@ -24,33 +51,61 @@ is_key() {
     esac
 }
 
-is_screenshot_path() {
-    case "${1:-}" in
-        /data/local/tmp/lingxi_screen_bridge/screen_*.jpg) ;;
-        *) return 1 ;;
-    esac
-    name=${1##*/}
-    [ "$1" = "$BRIDGE_DIR/$name" ] || return 1
-    case "$name" in
-        screen_*.jpg) ;;
-        *) return 1 ;;
-    esac
-    sequence=${name#screen_}
-    sequence=${sequence%.jpg}
-    case "$sequence" in
-        ''|*[!0-9]*) return 1 ;;
-        *) return 0 ;;
-    esac
-}
-
 finish_request() {
-    response_tmp=$BRIDGE_DIR/$1.done.tmp
+    response_tmp=$STREAM_DIR/$1.done.tmp
     response=$BRIDGE_DIR/$1.done
     rm -f "$response_tmp"
     printf '%s\n' "$2" > "$response_tmp"
     chown root:"$APP_GROUP_ID" "$response_tmp"
     chmod 640 "$response_tmp"
     mv "$response_tmp" "$response"
+}
+
+# The child owns both the blocking open and the fixed command. No intermediate pipeline:
+# wait reports screencap's actual exit code, including failure after partial output.
+capture_stream() {
+    path=$STREAM_DIR/$1.fifo
+    if ! mkfifo "$path" 2>/dev/null && ! mknod "$path" p 2>/dev/null; then
+        status=65
+        return
+    fi
+    fifo=$path
+    if [ ! -p "$fifo" ] || [ -L "$fifo" ] || ! chown root:"$APP_GROUP_ID" "$fifo" \
+            || ! chmod 0640 "$fifo"; then
+        status=65
+        stop_writer
+        return
+    fi
+    (
+        set -C
+        exec 9> "$fifo" || exit 65
+        # Check the opened descriptor, not just its path. Even if a file was substituted,
+        # not a single screenshot byte can be written to a regular file.
+        [ -p /proc/self/fd/9 ] || exit 65
+        [ ! -f "$BRIDGE_DIR/$1.cancel" ] || exit 70
+        exec screencap -p >&9
+    ) 2>/dev/null &
+    writer=$!
+    polls=0
+    max_polls=$(( STREAM_TIMEOUT * 20 ))
+    while kill -0 "$writer" 2>/dev/null; do
+        if [ -f "$BRIDGE_DIR/$1.cancel" ]; then
+            status=70
+            break
+        fi
+        polls=$(( polls + 1 ))
+        if [ "$polls" -ge "$max_polls" ]; then
+            status=75
+            break
+        fi
+        sleep 0.05
+    done
+    if [ "$status" -eq 0 ]; then
+        wait "$writer"
+        status=$?
+        writer=
+    fi
+    stop_writer
 }
 
 while true; do
@@ -72,14 +127,15 @@ while true; do
         case "$request_id" in
             ''|*[!0-9]*) rm -f "$request"; continue ;;
         esac
-        IFS= read -r command < "$request"
+        [ ! -L "$request" ] || continue
+        command=
+        IFS= read -r command < "$request" || command=
         rm -f "$request"
         if [ -f "$BRIDGE_DIR/$request_id.cancel" ]; then
             rm -f "$BRIDGE_DIR/$request_id.cancel"
             continue
         fi
         status=0
-        artifact_path=
         set -f
         set -- $command
         set +f
@@ -106,24 +162,10 @@ while true; do
                     status=64
                 fi
                 ;;
-            'screencap -j')
-                if [ "$#" -eq 3 ] && is_screenshot_path "$3"; then
-                    artifact_path=$3
-                    rm -f "$3"
-                    if screencap -j "$3" >/dev/null 2>&1; then
-                        chown root:"$APP_GROUP_ID" "$3"
-                        chmod 640 "$3"
-                        (sleep 30; rm -f "$3") >/dev/null 2>&1 &
-                    else
-                        status=$?
-                    fi
-                else
-                    status=64
-                fi
-                ;;
-            'rm -f')
-                if [ "$#" -eq 3 ] && is_screenshot_path "$3"; then
-                    rm -f "$3" || status=$?
+            'capture stream')
+                # Two tokens, numeric id bounded so the FIFO name can never be abusive.
+                if [ "$#" -eq 2 ] && [ "${#request_id}" -le 20 ]; then
+                    capture_stream "$request_id"
                 else
                     status=64
                 fi
@@ -131,7 +173,6 @@ while true; do
             *) status=64 ;;
         esac
         if [ -f "$BRIDGE_DIR/$request_id.cancel" ]; then
-            if [ -n "$artifact_path" ]; then rm -f "$artifact_path"; fi
             rm -f "$BRIDGE_DIR/$request_id.cancel"
             continue
         fi
@@ -139,7 +180,6 @@ while true; do
         # Close the small race where the app times out while done is being published.
         if [ -f "$BRIDGE_DIR/$request_id.cancel" ]; then
             rm -f "$BRIDGE_DIR/$request_id.done"
-            if [ -n "$artifact_path" ]; then rm -f "$artifact_path"; fi
             rm -f "$BRIDGE_DIR/$request_id.cancel"
         fi
     done

@@ -3,9 +3,6 @@ package app.lingxi.assistant.assistant;
 import app.lingxi.assistant.config.AppSettings;
 import app.lingxi.assistant.llm.CancelToken;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.function.LongSupplier;
 
@@ -17,29 +14,47 @@ final class TaskSession {
     final AppSettings.Snapshot settings;
     final CancelToken token = new CancelToken();
     final LongSupplier clock;
-    final List<Map<String, Object>> transcript = new ArrayList<>();
-    TaskBudget budget;
+    volatile TaskBudget budget;
     Future<?> worker, timeout, reminder;
     volatile Effect effect = Effect.NONE;
-    boolean visual, confirmationOnly;
+    final boolean visual;
+    boolean confirmationOnly, completed;
     int nativeCalls;
     String search = "";
-    String nativeToolNote = "";
-    String informationSpeech = "";
+    private String toolSummary = "";
 
     TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock) {
         this.generation = generation;
         this.settings = settings;
+        this.visual = settings.screenEnabled;
         this.clock = clock;
     }
 
     long remaining() {
-        return budget.remainingMs(clock.getAsLong());
+        TaskBudget current = budget;
+        // A speculative capture runs during ASR, before the command deadline starts.
+        return current == null ? 0L : current.remainingMs(clock.getAsLong());
     }
 
     void check() {
         token.check();
         if (remaining() <= 0) throw new Expired();
+    }
+
+    /** Retain just the latest known outcome, never the tool call, image or node binding. */
+    void result(Effect outcome, String text) {
+        effect = outcome;
+        toolSummary = ExecutionPolicy.containsImageData(text) ? "" : ExecutionPolicy.speech(text);
+    }
+
+    String historyReply(String reply) {
+        if (token.isCancelled() || effect == Effect.REJECTED || effect == Effect.UNKNOWN) return "";
+        if (completed) return reply;
+        return toolSummary.isEmpty() ? "" : "工具结果（仅供参考）：" + toolSummary;
+    }
+
+    String informationSpeech() {
+        return effect == Effect.INFO ? toolSummary : "";
     }
 
     static final class Expired extends RuntimeException { }

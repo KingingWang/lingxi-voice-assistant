@@ -68,6 +68,10 @@ public class ScreenSafetyTest {
         assertTrue(ScreenSafety.isHardSensitive("OTP"));
         assertTrue(ScreenSafety.isHardSensitive("扫码登录"));
         assertTrue(ScreenSafety.isHardSensitive("登录二维码"));
+        assertTrue(ScreenSafety.isHardSensitive("刷新二维码"));
+        assertTrue(ScreenSafety.isHardSensitive("请使用手机扫码"));
+        assertTrue(ScreenSafety.isHardSensitive("账号登录"));
+        assertTrue(ScreenSafety.isHardSensitive("QR Code"));
         assertTrue(ScreenSafety.isHardSensitive("立即支付"));
         assertTrue(ScreenSafety.isHardSensitive("授权确认"));
         assertFalse("a bare login tab must not block the whole window",

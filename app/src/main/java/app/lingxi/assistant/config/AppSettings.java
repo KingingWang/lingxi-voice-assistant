@@ -24,7 +24,8 @@ public final class AppSettings {
     private static final String KEY_MODEL = "model";
     private static final String KEY_MCP = "mcp_json";
     private static final String KEY_SCOPE = "memory_scope";
-    private static final String KEY_SCREEN = "screen_enabled";
+    // The legacy opt-in covered only selected tasks, not pre-capture and every model request.
+    private static final String KEY_SCREEN = "screen_all_requests";
     private static final String KEY_FAVORITES = "favorites";
 
     /** Capture all settings together at wake time, before any recognition/network delay. */
@@ -100,6 +101,13 @@ public final class AppSettings {
         return preferences.getBoolean(KEY_SCREEN, false);
     }
 
+    public boolean mayShareScreen(Snapshot owner) {
+        Map<String, ?> live = preferences.getAll();
+        return owner.screenEnabled && Boolean.TRUE.equals(live.get(KEY_SCREEN))
+                && owner.scope.equals(Snapshot.value(live, KEY_SCOPE, ""))
+                && owner.model.equals(Snapshot.value(live, KEY_MODEL, DEFAULT_MODEL));
+    }
+
     public Map<String, String> getFavorites() {
         return snapshot().favorites;
     }
@@ -115,6 +123,7 @@ public final class AppSettings {
                 .putString(KEY_MODEL, model.trim())
                 .putString(KEY_MCP, mcpJson.trim())
                 .putBoolean(KEY_SCREEN, screenEnabled)
+                .remove("screen_enabled")
                 .putString(KEY_FAVORITES, Json.write(favorites))
                 .putString(KEY_SCOPE, changed ? UUID.randomUUID().toString() : old.scope)
                 .commit();

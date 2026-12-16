@@ -2,29 +2,31 @@ package app.lingxi.assistant.screen;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Rect;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
+import java.io.ByteArrayOutputStream;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 import app.lingxi.assistant.llm.CancelToken;
 
 /**
- * Single entry point for short screen automation.
+ * Single entry point for screen observation and short screen automation.
+ *
+ * <p>Every model request owns exactly one fresh frame: {@link #observe()} streams an in-memory
+ * screenshot from the root bridge (never a file) after a fresh safety node scan, and any
+ * previous frame, node index and Base64 reference are dropped before the capture. Callers
+ * decide reuse through {@link #canReuseObservation()}, release the uploaded image through
+ * {@link #releaseImage()} and drop everything through {@link #clearObservation()}.
  *
  * <p>Flow per action: verify task is still active, consume the shared action budget, re-read
- * live node bounds (node taps), inject one fixed root command, then return a fresh observation
- * so the model can verify the result before the next action.
+ * live node bounds (node taps), inject one fixed root command, then invalidate the frame the
+ * action was based on so the orchestrator waits for the window and captures a fresh one.
  */
 public final class ScreenController {
     private static final String TAG = "LingxiScreen";
@@ -32,9 +34,10 @@ public final class ScreenController {
     private static final int SCREENSHOT_JPEG_QUALITY = 72;
     private static final long COMMAND_TIMEOUT_MS = 4_000L;
     private static final long SCREENSHOT_TIMEOUT_MS = 6_000L;
-    private static final long ACTION_SETTLE_MS = 250L;
     private static final long AWAIT_POLL_MS = 25L;
-    private static final AtomicInteger SCREENSHOT_SEQUENCE = new AtomicInteger();
+    /** Kept free on every capture so the model call still has time budget afterwards. */
+    private static final long MODEL_RESERVE_MS = 1_500L;
+    private static final long MIN_SCREENSHOT_TIMEOUT_MS = 1_000L;
 
     public static final class Observation {
         private final NodeIndex nodes;
@@ -73,6 +76,17 @@ public final class ScreenController {
             return coverageComplete;
         }
 
+        /** False after {@link ScreenController#releaseImage()}: the binding stays, the pixels go. */
+        boolean hasImage() {
+            return imageBase64 != null && !imageBase64.isEmpty();
+        }
+
+        /** Copy that keeps window binding and node index but drops the Base64 image reference. */
+        Observation withoutImage() {
+            return new Observation(nodes, width, height, null, accessibilityReady,
+                    packageName, windowId, coverageComplete);
+        }
+
         public Map<String, Object> toMap() {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("width", width);
@@ -80,9 +94,9 @@ public final class ScreenController {
             map.put("accessibility", accessibilityReady ? "ready" : "unavailable");
             map.put("coverage", coverageComplete ? "complete" : "partial");
             map.put("nodes", nodes.toMapList(width, height));
-            String actionHint = nodes.videoActionHint(width, height);
-            if (!actionHint.isEmpty()) map.put("action_hint", actionHint);
-            map.put("image", imageBase64);
+            // Always present so every request has a stable schema; "" means no video hint.
+            map.put("action_hint", nodes.videoActionHint(width, height));
+            if (hasImage()) map.put("image", imageBase64);
             map.put("note", "点击优先用 node id；无节点时用 0-999 归一化坐标，不要用压缩图片像素；"
                     + "coverage=partial 时坐标点击会被拒绝");
             return map;
@@ -93,17 +107,64 @@ public final class ScreenController {
         long now();
     }
 
+    /**
+     * Live window facts. The production implementation binds to the accessibility service
+     * statics; unit tests inject a fake so frame lifecycle is testable on the JVM.
+     */
+    interface WindowSource {
+        /** Foreground package, or {@code null} when the accessibility service is not running. */
+        String packageName();
+
+        int windowId();
+
+        long changeSequence();
+
+        NodeIndex nodes(int width, int height);
+
+        int[] liveCenter(NodeIndex index, int id);
+    }
+
+    private static final class ServiceWindow implements WindowSource {
+        @Override public String packageName() {
+            ScreenAccessibilityService service = ScreenAccessibilityService.get();
+            return service == null ? null : service.currentPackageName();
+        }
+
+        @Override public int windowId() {
+            ScreenAccessibilityService service = ScreenAccessibilityService.get();
+            return service == null ? -1 : service.currentWindowId();
+        }
+
+        @Override public long changeSequence() {
+            return ScreenAccessibilityService.windowChangeSequence();
+        }
+
+        @Override public NodeIndex nodes(int width, int height) {
+            ScreenAccessibilityService service = ScreenAccessibilityService.get();
+            return service == null ? null : service.observeNodes(width, height);
+        }
+
+        @Override public int[] liveCenter(NodeIndex index, int id) {
+            ScreenAccessibilityService service = ScreenAccessibilityService.get();
+            return service == null ? null : service.findLiveNodeCenter(index, id);
+        }
+    }
+
     private final RootBridge shell;
     private final Clock clock;
+    private final WindowSource window;
     private final int displayWidth;
     private final int displayHeight;
     private ScreenBudget budget;
     private CancelToken token;
     private LongSupplier remainingMs;
     private BooleanSupplier consumeAction;
-    private NodeIndex lastObservedNodes;
-    private Observation lastObservation;
-    private long lastObservationAtMs;
+    // Prefetch captures run on the controller's capture executor while the task worker reads
+    // and releases frames, so all frame state is published through volatile fields.
+    private volatile NodeIndex lastObservedNodes;
+    private volatile Observation lastObservation;
+    private volatile long lastObservationAtMs;
+    private volatile long lastObservationSequence;
     private final ScreenPulse.RepeatTapGuard repeatTapGuard = new ScreenPulse.RepeatTapGuard();
 
     public ScreenController(int displayWidth, int displayHeight) {
@@ -111,10 +172,16 @@ public final class ScreenController {
     }
 
     ScreenController(int displayWidth, int displayHeight, RootBridge shell, Clock clock) {
+        this(displayWidth, displayHeight, shell, clock, new ServiceWindow());
+    }
+
+    ScreenController(int displayWidth, int displayHeight, RootBridge shell, Clock clock,
+                     WindowSource window) {
         this.displayWidth = displayWidth;
         this.displayHeight = displayHeight;
         this.shell = shell;
         this.clock = clock;
+        this.window = window;
     }
 
     /** Starts a new short task. Every screen action consumes one unit of the shared budget. */
@@ -133,9 +200,7 @@ public final class ScreenController {
 
     /** Invalidates queued bridge work immediately on a new wake. */
     public void cancel() {
-        lastObservation = null;
-        lastObservationAtMs = 0L;
-        lastObservedNodes = null;
+        discardFrameCache();
         shell.close();
     }
 
@@ -155,9 +220,7 @@ public final class ScreenController {
         this.token = token;
         this.remainingMs = remainingMs;
         this.consumeAction = consumeAction;
-        this.lastObservedNodes = null;
-        this.lastObservation = null;
-        this.lastObservationAtMs = 0L;
+        discardFrameCache();
         this.repeatTapGuard.reset();
     }
 
@@ -166,61 +229,42 @@ public final class ScreenController {
         return RootBridge.isAvailable(RootBridge.defaultDirectory());
     }
 
-    public Observation observe() {
-        return observe(null);
-    }
-
     /**
-     * Returns a fresh observation. A full-resolution capture that is still young is reused:
-     * native {@code screencap} costs ~1.2s on this box, so re-reading it inside the same model
-     * turn would dominate the 20s budget without adding information. Actions always invalidate
-     * the cache, so a reused frame can never hide the effect of a tap.
+     * Captures the single latest frame for the next model request: a fresh safety node scan
+     * first, then an in-memory screenshot streamed from the root bridge. No file ever touches
+     * the disk, and the previous frame, node index and Base64 reference are dropped before the
+     * capture starts. Reuse inside one window is the caller's decision through
+     * {@link #canReuseObservation()}; this method always returns a fresh capture.
      */
-    public Observation observe(double[] region) {
+    public Observation observe() {
+        discardFrameCache();
         if (token != null) {
             token.check();
         }
         // Fresh identity gate before anything else: unknown window or sensitive package
         // fails closed before a capture is even queued.
-        ScreenAccessibilityService service = ScreenAccessibilityService.get();
-        if (service == null) {
+        String capturedPackage = window.packageName();
+        if (capturedPackage == null) {
             throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
         }
-        String capturedPackage = service.currentPackageName();
-        int capturedWindow = service.currentWindowId();
+        int capturedWindow = window.windowId();
         ScreenSafety.checkPackageName(capturedPackage);
-        if (region == null && lastObservation != null
-                && clock.now() - lastObservationAtMs < ScreenPulse.SCREENSHOT_REUSE_WINDOW_MS
-                && capturedPackage.equals(lastObservation.getPackageName())
-                && capturedWindow == lastObservation.getWindowId()) {
-            Log.i(TAG, "reusing recent screenshot; ageMs="
-                    + (clock.now() - lastObservationAtMs));
-            return lastObservation;
-        }
         // One fresh safety scan before the capture starts; the same index is reused for the
         // observation so a capture never serializes behind a second traversal.
-        NodeIndex nodes = service.observeNodes(displayWidth, displayHeight);
+        NodeIndex nodes = window.nodes(displayWidth, displayHeight);
+        if (nodes == null) {
+            throw new IllegalStateException("节点读取不可用，已停止截图");
+        }
         assertIndexSafe(nodes);
         if (!isSameWindow(capturedPackage, capturedWindow)) {
             throw new IllegalStateException("窗口已切换，取消采集");
         }
+        long sequence = window.changeSequence();
         long started = clock.now();
-        String remotePath = newScreenshotPath();
-        String image;
-        try {
-            if (token != null) {
-                token.check();
-            }
-            image = encodeForModel(shell.runScreenshot(remotePath, SCREENSHOT_TIMEOUT_MS), region);
-        } finally {
-            if (token == null || !token.isCancelled()) {
-                try {
-                    shell.run(RootCommands.deleteScreenshot(remotePath), COMMAND_TIMEOUT_MS);
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "failed to delete screenshot", e);
-                }
-            }
+        if (token != null) {
+            token.check();
         }
+        String image = encodeForModel(shell.runScreenshot(screenshotTimeoutMs()));
         if (token != null) {
             token.check();
         }
@@ -230,23 +274,68 @@ public final class ScreenController {
             discardFrameCache();
             throw new IllegalStateException("截图期间窗口已切换，本次画面已丢弃，不会发送");
         }
-        lastObservedNodes = nodes;
         Observation observation = new Observation(nodes, displayWidth, displayHeight, image,
                 true, capturedPackage, capturedWindow, nodes.isCoverageComplete());
-        if (region == null) {
-            lastObservation = observation;
-            lastObservationAtMs = clock.now();
-        }
+        publishObservation(observation, clock.now(), sequence);
         Log.i(TAG, "observation timing: capture+encode=" + (clock.now() - started)
                 + "ms actionableNodes=" + nodes.getNodes().size()
                 + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial"));
         return observation;
     }
 
+    /**
+     * True only when the latest capture still holds its image, is bound to the unchanged
+     * foreground window (package, window id and no window-change event since the capture) and
+     * is younger than the reuse window. This lets an ASR-period prefetch frame serve the first
+     * model request without a second capture; anything stale forces a fresh {@link #observe()}.
+     */
+    public boolean canReuseObservation() {
+        Observation frame = lastObservation;
+        if (frame == null || !frame.hasImage()) {
+            return false;
+        }
+        if (clock.now() - lastObservationAtMs > ScreenPulse.SCREENSHOT_REUSE_WINDOW_MS) {
+            return false;
+        }
+        if (window.changeSequence() != lastObservationSequence) {
+            return false;
+        }
+        return isSameWindow(frame.getPackageName(), frame.getWindowId());
+    }
+
+    /** Drops the whole frame: image, node index and window binding. Never throws. */
+    public void clearObservation() {
+        discardFrameCache();
+    }
+
+    /**
+     * Drops only the uploaded Base64 image while the window binding, coverage flag and node
+     * index stay, so a tap the model already committed to is still verified against the exact
+     * frame it saw. After this, {@link #canReuseObservation()} is false: no image, no reuse.
+     */
+    public void releaseImage() {
+        Observation frame = lastObservation;
+        if (frame == null || !frame.hasImage()) {
+            return;
+        }
+        lastObservation = frame.withoutImage();
+    }
+
+    /**
+     * Publishes one captured frame as the single latest observation. Package-private so unit
+     * tests can install a frame without Android services; {@link #observe()} uses the same
+     * path, so there is no test-only production logic.
+     */
+    void publishObservation(Observation observation, long atMs, long sequence) {
+        lastObservedNodes = observation == null ? null : observation.nodes;
+        lastObservation = observation;
+        lastObservationAtMs = atMs;
+        lastObservationSequence = sequence;
+    }
+
     public String tapNode(String nodeId) {
         return guarded(() -> {
-            ScreenAccessibilityService service = ScreenAccessibilityService.get();
-            if (service == null) {
+            if (window.packageName() == null) {
                 throw new IllegalStateException("无障碍节点读取未开启，请改用坐标点击");
             }
             int id = parseNodeId(nodeId);
@@ -254,7 +343,7 @@ public final class ScreenController {
             if (index == null) {
                 throw new IllegalStateException("请先使用最新自动截图中的节点编号");
             }
-            int[] center = service.findLiveNodeCenter(index, id);
+            int[] center = window.liveCenter(index, id);
             if (center == null) {
                 throw new IllegalStateException("节点已消失或不可点击，请重新观察屏幕");
             }
@@ -301,32 +390,27 @@ public final class ScreenController {
     public String key(String key) {
         String normalized = key == null ? "" : key.toLowerCase(Locale.ROOT);
         ScreenSafety.checkKey(normalized);
-        boolean escape = "home".equals(normalized) || "back".equals(normalized);
+        // No key escapes the bound-frame gate: back/home are navigation, not a license to
+        // act without a verified, safe window behind the frame the model saw.
         return guarded(() -> {
             shell.run(RootCommands.key(normalized), COMMAND_TIMEOUT_MS);
             return "已按键 " + normalized;
-        }, escape);
+        });
     }
 
     private String guarded(Action action) {
-        return guarded(action, false);
-    }
-
-    private String guarded(Action action, boolean escapeFromSensitiveWindow) {
         if (token != null) {
             token.check();
         }
-        if (!escapeFromSensitiveWindow) {
-            assertObservationAllowed();
-        }
+        assertObservationAllowed();
         if (!tryConsumeAction()) {
             throw new IllegalStateException("本次任务屏幕操作预算已用完");
         }
         String result = action.run();
-        lastObservation = null;
-        lastObservationAtMs = 0L;
-        lastObservedNodes = null;
-        awaitChange(ACTION_SETTLE_MS);
+        // Every action invalidates the frame it was based on; the orchestrator waits for the
+        // window to settle and captures a fresh screenshot for the next model request, so a
+        // later action can never be bound to a pre-action frame.
+        discardFrameCache();
         return result;
     }
 
@@ -349,13 +433,13 @@ public final class ScreenController {
         if (remaining != null) {
             limit = Math.min(limit, Math.max(0L, remaining.getAsLong()));
         }
-        long startSequence = ScreenAccessibilityService.windowChangeSequence();
+        long startSequence = window.changeSequence();
         long deadline = clock.now() + limit;
         while (clock.now() < deadline) {
             if (token != null) {
                 token.check();
             }
-            if (ScreenAccessibilityService.windowChangeSequence() != startSequence) {
+            if (window.changeSequence() != startSequence) {
                 return;
             }
             try {
@@ -379,10 +463,6 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
-        ScreenAccessibilityService service = ScreenAccessibilityService.get();
-        if (service == null) {
-            throw new IllegalStateException("无障碍未开启，已停用屏幕观察以防止采集敏感窗口");
-        }
         assertSafeWindow();
         Observation frame = lastObservation;
         if (frame == null || !isSameWindow(frame.getPackageName(), frame.getWindowId())) {
@@ -393,12 +473,16 @@ public final class ScreenController {
 
     /** Fail closed when nodes/package cannot be inspected; never blind-tap a system window. */
     private void assertSafeWindow() {
-        ScreenAccessibilityService service = ScreenAccessibilityService.get();
-        if (service == null) {
+        String currentPackage = window.packageName();
+        if (currentPackage == null) {
             throw new IllegalStateException("无障碍未开启，已停用屏幕动作以防止误操作系统设置");
         }
-        ScreenSafety.checkPackageName(service.currentPackageName());
-        assertIndexSafe(service.observeNodes(displayWidth, displayHeight));
+        ScreenSafety.checkPackageName(currentPackage);
+        NodeIndex index = window.nodes(displayWidth, displayHeight);
+        if (index == null) {
+            throw new IllegalStateException("节点读取不可用，已停止屏幕动作");
+        }
+        assertIndexSafe(index);
     }
 
     /** One shared content gate: credential text anywhere (including non-clickable labels)
@@ -462,42 +546,56 @@ public final class ScreenController {
     }
 
     private boolean isSameWindow(String observedPackage, int observedWindowId) {
-        ScreenAccessibilityService service = ScreenAccessibilityService.get();
-        if (service == null) {
+        String currentPackage = window.packageName();
+        if (currentPackage == null) {
             return false;
         }
-        return observedWindowId >= 0 && ScreenPulse.isFrameUsable(observedPackage, service.currentPackageName())
-                && observedWindowId == service.currentWindowId();
+        return observedWindowId >= 0
+                && ScreenPulse.isFrameUsable(observedPackage, currentPackage)
+                && observedWindowId == window.windowId();
     }
 
     private void discardFrameCache() {
         lastObservation = null;
         lastObservationAtMs = 0L;
+        lastObservationSequence = 0L;
         lastObservedNodes = null;
     }
 
-    private String encodeForModel(byte[] capture, double[] region) {
-        Bitmap bitmap = BitmapFactory.decodeByteArray(capture, 0, capture.length);
+    /** Caps the streaming capture so a normal loop always keeps model time in reserve. */
+    private long screenshotTimeoutMs() {
+        LongSupplier remaining = remainingMs;
+        long limit = SCREENSHOT_TIMEOUT_MS;
+        if (remaining != null) {
+            limit = Math.min(limit, remaining.getAsLong() - MODEL_RESERVE_MS);
+        }
+        return Math.max(MIN_SCREENSHOT_TIMEOUT_MS, limit);
+    }
+
+    private String encodeForModel(byte[] capture) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(capture, 0, capture.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw new IllegalStateException("截图解码失败：不是有效图片");
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        // Sub-sample very large captures during decode so full-resolution pixels never all
+        // live in memory; the exact fit to SCREENSHOT_MAX_DIMENSION happens after decode.
+        int sampleSize = 1;
+        while (Math.max(bounds.outWidth, bounds.outHeight) / (sampleSize * 2)
+                >= SCREENSHOT_MAX_DIMENSION) {
+            sampleSize *= 2;
+        }
+        options.inSampleSize = sampleSize;
+        Bitmap bitmap = BitmapFactory.decodeByteArray(capture, 0, capture.length, options);
         if (bitmap == null) {
             throw new IllegalStateException("截图解码失败");
         }
+        Bitmap scaled = null;
         try {
-            Bitmap source = bitmap;
-            Bitmap cropped = null;
-            if (region != null && region.length == 4) {
-                requireValidCoordinate(region[0], region[1]);
-                requireValidCoordinate(region[2], region[3]);
-                int left = NormalizedCoordinates.toPixel(region[0], displayWidth);
-                int top = NormalizedCoordinates.toPixel(region[1], displayHeight);
-                int width = Math.max(1, NormalizedCoordinates.toPixel(region[2], displayWidth) - left);
-                int height = Math.max(1, NormalizedCoordinates.toPixel(region[3], displayHeight) - top);
-                cropped = Bitmap.createBitmap(bitmap, left, top,
-                        Math.min(width, bitmap.getWidth() - left),
-                        Math.min(height, bitmap.getHeight() - top));
-                source = cropped;
-            }
-            int targetWidth = source.getWidth();
-            int targetHeight = source.getHeight();
+            int targetWidth = bitmap.getWidth();
+            int targetHeight = bitmap.getHeight();
             if (targetWidth > SCREENSHOT_MAX_DIMENSION || targetHeight > SCREENSHOT_MAX_DIMENSION) {
                 double scale = Math.min(
                         (double) SCREENSHOT_MAX_DIMENSION / targetWidth,
@@ -505,15 +603,21 @@ public final class ScreenController {
                 targetWidth = Math.max(1, (int) Math.round(targetWidth * scale));
                 targetHeight = Math.max(1, (int) Math.round(targetHeight * scale));
             }
-            Bitmap scaled = Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true);
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-            scaled.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out);
+            scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
+                    || out.size() == 0) {
+                throw new IllegalStateException("截图编码失败");
+            }
             return "data:image/jpeg;base64,"
                     + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
         } finally {
+            // Release every intermediate pixel buffer as early as possible: the frame only
+            // lives in memory and the scaled copy owns a separate allocation.
+            if (scaled != null && scaled != bitmap) {
+                scaled.recycle();
+            }
             bitmap.recycle();
-            // cropped/scaled bitmaps share the same pixel storage or are cheap GC handles;
-            // the original bitmap recycle above releases the underlying allocation.
         }
     }
 
@@ -526,12 +630,5 @@ public final class ScreenController {
         } catch (NumberFormatException e) {
             throw new IllegalStateException("node_id 必须是数字: " + nodeId);
         }
-    }
-
-    private String newScreenshotPath() {
-        int sequence = SCREENSHOT_SEQUENCE.incrementAndGet() % 1_000_000;
-        long unique = System.currentTimeMillis() * 1_000L + sequence % 1_000;
-        return String.format(Locale.ROOT,
-                "/data/local/tmp/lingxi_screen_bridge/screen_%d.jpg", unique);
     }
 }

@@ -2,13 +2,31 @@ package app.lingxi.assistant.assistant;
 
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import app.lingxi.assistant.llm.ChatResponse;
 import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.llm.ToolSpec;
+import app.lingxi.assistant.util.Json;
 
 final class ExecutionPolicy {
+    private static final Pattern IMAGE_DATA = Pattern.compile(
+            "data:image/|;base64,|/9j/[^\\s]{16}|iVBORw0KGgo", Pattern.CASE_INSENSITIVE);
+
     private ExecutionPolicy() { }
+
+    // A provider echo must not turn the one-shot image into speech, history or a tool argument.
+    static boolean containsImageData(String text) {
+        return text != null && IMAGE_DATA.matcher(text).find();
+    }
+
+    static boolean containsImageData(ChatResponse response) {
+        if (containsImageData(response.getContent())) return true;
+        for (ToolCall call : response.getToolCalls()) {
+            if (containsImageData(call.getId()) || containsImageData(Json.write(call.getArguments()))) return true;
+        }
+        return false;
+    }
 
     static String speech(String text) {
         if (text == null) return "";

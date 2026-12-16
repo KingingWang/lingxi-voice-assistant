@@ -15,9 +15,13 @@ public final class RootCommands {
     private RootCommands() {
     }
 
-    public static String screenshot(String remotePath) {
-        requireSafePath(remotePath);
-        return "screencap -j " + remotePath;
+    /**
+     * Fixed, argument-free capture command: the daemon runs {@code screencap} and streams the
+     * PNG bytes back through the per-request FIFO. No path ever reaches the shell, so no
+     * screenshot file can be created, redirected or left behind on the disk.
+     */
+    public static String captureStream() {
+        return "capture stream";
     }
 
     public static String tap(int x, int y) {
@@ -59,12 +63,6 @@ public final class RootCommands {
         }
     }
 
-    /** Removes only our own screenshot file; the path is always app-generated and validated. */
-    public static String deleteScreenshot(String remotePath) {
-        requireSafePath(remotePath);
-        return "rm -f " + remotePath;
-    }
-
     public static String[] allowListedKeys() {
         List<String> keys = new ArrayList<>();
         keys.add("up");
@@ -88,12 +86,5 @@ public final class RootCommands {
             throw new IllegalArgumentException("coordinate out of range: " + value);
         }
         return value;
-    }
-
-    private static void requireSafePath(String path) {
-        if (path == null || !path.matches(
-                "/data/local/tmp/lingxi_screen_bridge/screen_[a-zA-Z0-9_]+\\.jpg")) {
-            throw new IllegalArgumentException("unsafe screenshot path");
-        }
     }
 }

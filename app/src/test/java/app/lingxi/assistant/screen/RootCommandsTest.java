@@ -39,15 +39,8 @@ public class RootCommandsTest {
         }
     }
 
-    @Test public void rejectsUnsafeScreenshotPath() {
-        try {
-            RootCommands.screenshot("/data/local/tmp/../../etc/passwd");
-            fail("unsafe path must be rejected");
-        } catch (IllegalArgumentException expected) {
-            assertTrue(expected.getMessage().contains("unsafe"));
-        }
-        assertEquals("screencap -j /data/local/tmp/lingxi_screen_bridge/screen_1.jpg",
-                RootCommands.screenshot("/data/local/tmp/lingxi_screen_bridge/screen_1.jpg"));
+    @Test public void captureStreamIsFixedAndArgumentFree() {
+        assertEquals("capture stream", RootCommands.captureStream());
     }
 
     @Test public void rejectsNegativeAndHugeCoordinates() {

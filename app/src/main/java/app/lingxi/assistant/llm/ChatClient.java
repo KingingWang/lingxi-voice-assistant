@@ -4,7 +4,6 @@ import app.lingxi.assistant.util.Json;
 
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -33,9 +32,8 @@ public final class ChatClient {
     public static final class HttpStatusException extends IOException {
         private final int status;
 
-        HttpStatusException(int status, String detail, int attempt) {
-            super("HTTP " + status + " (attempt " + attempt + "/" + MAX_HTTP_ATTEMPTS + ")"
-                    + (detail.isEmpty() ? "" : ": " + detail));
+        HttpStatusException(int status, int attempt) {
+            super("HTTP " + status + " (attempt " + attempt + "/" + MAX_HTTP_ATTEMPTS + ")");
             this.status = status;
         }
 
@@ -85,6 +83,24 @@ public final class ChatClient {
     private final String apiKey;
     private final String baseUrlField;
 
+    /** A new body per HTTP attempt. The transport never adds a frame to conversation history. */
+    public static final class Request {
+        public final List<Map<String, Object>> messages;
+        public final List<ToolSpec> tools;
+
+        public Request(List<Map<String, Object>> messages, List<ToolSpec> tools) {
+            this.messages = messages;
+            this.tools = tools;
+        }
+    }
+
+    public interface RequestSource {
+        Request prepare();
+        /** Return a text-only replacement if permission/window changed during connection. */
+        default Request beforeUpload(Request request) { return request; }
+        default void release() { }
+    }
+
     public ChatClient(String baseUrl, String apiKey) {
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.baseUrlField = normalizeChatUrl(baseUrl);
@@ -102,13 +118,24 @@ public final class ChatClient {
     public ChatResponse stream(List<Map<String, Object>> messages, List<ToolSpec> tools,
                                String model, CancelToken token, long timeoutMs,
                                Runnable beforeUpload) throws IOException {
+        return stream(new RequestSource() {
+            @Override public Request prepare() { return new Request(messages, tools); }
+            @Override public Request beforeUpload(Request request) {
+                beforeUpload.run();
+                return request;
+            }
+        }, model, token, timeoutMs);
+    }
+
+    public ChatResponse stream(RequestSource source, String model, CancelToken token,
+                               long timeoutMs) throws IOException {
         long deadlineNs = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
         for (int attempt = 1; ; attempt++) {
             long remainingMs = remainingMs(deadlineNs);
             if (remainingMs <= 0L) throw new IOException("model deadline reached");
             try {
-                return streamOnce(messages, tools, model, token, remainingMs, attempt, beforeUpload);
+                return streamOnce(source, model, token, deadlineNs, attempt);
             } catch (HttpStatusException error) {
                 if (token != null) token.check();
                 if (!error.isRetryable() || attempt >= MAX_HTTP_ATTEMPTS) throw error;
@@ -119,24 +146,22 @@ public final class ChatClient {
         }
     }
 
-    private ChatResponse streamOnce(List<Map<String, Object>> messages,
-                                    List<ToolSpec> tools,
-                                    String model,
-                                    CancelToken token,
-                                    long timeoutMs,
-                                    int attempt, Runnable beforeUpload) throws IOException {
+    private ChatResponse streamOnce(RequestSource source, String model, CancelToken token,
+                                    long deadlineNs, int attempt) throws IOException {
         if (token != null) {
             token.check();
         }
         HttpURLConnection connection = null;
         try {
-            connection = open(messages, tools, model, timeoutMs, token, beforeUpload);
+            try {
+                connection = open(source, model, deadlineNs, token);
+            } finally {
+                source.release();
+            }
             int status = connection.getResponseCode();
             if (status != 200) {
-                String body = readQuietly(connection.getErrorStream());
-                String detail = body.replaceAll("\\s+", " ").trim();
-                if (detail.length() > 120) detail = detail.substring(0, 120);
-                throw new HttpStatusException(status, detail, attempt);
+                // Some providers echo prompts, credentials or image data in error bodies.
+                throw new HttpStatusException(status, attempt);
             }
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     connection.getInputStream(), StandardCharsets.UTF_8))) {
@@ -177,14 +202,10 @@ public final class ChatClient {
         if (token != null) token.check();
     }
 
-    private HttpURLConnection open(List<Map<String, Object>> messages,
-                                   List<ToolSpec> tools,
-                                   String model,
-                                   long timeoutMs,
-                                   CancelToken token, Runnable beforeUpload) throws IOException {
+    private static byte[] serialize(Request request, String model) {
         Map<String, Object> body = Json.obj();
         body.put("model", model);
-        body.put("messages", messages);
+        body.put("messages", request.messages);
         body.put("stream", true);
         body.put("stream_options", Json.obj("include_usage", true));
         body.put("temperature", 0.2);
@@ -192,15 +213,24 @@ public final class ChatClient {
         Map<String, Object> thinking = Json.obj();
         thinking.put("type", "disabled");
         body.put("thinking", thinking);
-        if (tools != null && !tools.isEmpty()) {
+        if (request.tools != null && !request.tools.isEmpty()) {
             List<Object> declarations = new ArrayList<>();
-            for (ToolSpec tool : tools) {
+            for (ToolSpec tool : request.tools) {
                 declarations.add(tool.toOpenAi());
             }
             body.put("tools", declarations);
             body.put("tool_choice", "auto");
         }
-        byte[] payload = Json.write(body).getBytes(StandardCharsets.UTF_8);
+        return Json.write(body).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private HttpURLConnection open(RequestSource source, String model, long deadlineNs,
+                                   CancelToken token) throws IOException {
+        Request prepared = source.prepare();
+        if (token != null) token.check();
+        byte[] payload = serialize(prepared, model);
+        long timeoutMs = remainingMs(deadlineNs);
+        if (timeoutMs <= 0) throw new IOException("model deadline reached");
         URL url = new URL(normalizeChatUrl(baseUrl()));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         // Never follow redirects automatically: a 3xx must not forward the Authorization
@@ -216,14 +246,18 @@ public final class ChatClient {
             connection.setConnectTimeout((int) Math.min(timeoutMs, 10_000L));
             connection.setReadTimeout((int) timeoutMs);
             connection.setDoOutput(true);
+            connection.setUseCaches(false);
             connection.setRequestProperty("Content-Type", "application/json");
             connection.setRequestProperty("Accept", "text/event-stream");
             if (!apiKey.isEmpty()) {
                 connection.setRequestProperty("Authorization", "Bearer " + apiKey);
             }
             try (OutputStream output = connection.getOutputStream()) {
-                beforeUpload.run();
                 if (token != null) token.check();
+                Request checked = source.beforeUpload(prepared);
+                if (checked != prepared) payload = serialize(checked, model);
+                if (token != null) token.check();
+                if (remainingMs(deadlineNs) <= 0) throw new IOException("model deadline reached");
                 output.write(payload);
                 output.flush();
             }
@@ -391,23 +425,6 @@ public final class ChatClient {
             }
         }
         return fallback;
-    }
-
-    private static String readQuietly(InputStream stream) {
-        if (stream == null) {
-            return "";
-        }
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            StringBuilder out = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null && out.length() < 2_000) {
-                out.append(line);
-            }
-            return out.toString();
-        } catch (IOException e) {
-            return "";
-        }
     }
 
     private static final class ToolAccumulator {

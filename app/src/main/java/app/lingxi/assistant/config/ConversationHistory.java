@@ -2,68 +2,33 @@ package app.lingxi.assistant.config;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.Deque;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
-/** Two completed turns, including tool calls and results, held only in process memory. */
+/** Only completed text pairs cross task boundaries. Never retain a request or tool transcript. */
 public final class ConversationHistory {
     public static final class Turn {
         public final String user;
         public final String assistant;
-        public final List<Map<String, Object>> messages;
 
         Turn(String user, String assistant) {
-            this(user, assistant, Arrays.asList(
-                    message("user", user), message("assistant", assistant)));
-        }
-
-        Turn(String user, String assistant, List<Map<String, Object>> messages) {
             this.user = user;
             this.assistant = assistant;
-            this.messages = Collections.unmodifiableList(messages);
         }
     }
 
-    private static final int MAX_TURNS = 2;
+    private static final int MAX_TURNS = 10;
+    private static final int MAX_USER_CHARS = 200;
+    private static final int MAX_ASSISTANT_CHARS = 240;
+    private static final int MAX_TOTAL_CHARS = 4_000;
     private final Deque<Turn> turns = new ArrayDeque<>();
 
     public synchronized void add(String user, String assistant) {
-        if (user == null || assistant == null || user.trim().isEmpty()) {
-            return;
-        }
-        add(Arrays.asList(message("user", user.trim()), message("assistant", assistant.trim())));
-    }
-
-    /** Stores one complete user -> tool calls/results -> final assistant transcript. */
-    public synchronized void add(List<Map<String, Object>> messages) {
-        if (messages == null || messages.isEmpty()) return;
-        List<Map<String, Object>> copy = new ArrayList<>();
-        String user = "";
-        String assistant = "";
-        for (Map<String, Object> message : messages) {
-            if (message == null) continue;
-            Object role = message.get("role");
-            if (!"user".equals(role) && !"assistant".equals(role) && !"tool".equals(role)) {
-                continue;
-            }
-            Map<String, Object> frozen = freeze(message);
-            copy.add(frozen);
-            Object content = frozen.get("content");
-            if ("user".equals(role) && user.isEmpty() && content instanceof String) {
-                user = ((String) content).trim();
-            }
-            if ("assistant".equals(role) && content instanceof String
-                    && !((String) content).trim().isEmpty()) {
-                assistant = ((String) content).trim();
-            }
-        }
-        if (user.isEmpty() || copy.isEmpty()) return;
-        turns.addLast(new Turn(user, assistant, copy));
-        while (turns.size() > MAX_TURNS) {
+        if (user == null || assistant == null
+                || user.trim().isEmpty() || assistant.trim().isEmpty()) return;
+        turns.addLast(new Turn(truncate(user.trim(), MAX_USER_CHARS),
+                truncate(assistant.trim(), MAX_ASSISTANT_CHARS)));
+        while (turns.size() > MAX_TURNS || totalChars() > MAX_TOTAL_CHARS) {
             turns.removeFirst();
         }
     }
@@ -76,31 +41,17 @@ public final class ConversationHistory {
         turns.clear();
     }
 
-    private static Map<String, Object> message(String role, String content) {
-        Map<String, Object> message = new LinkedHashMap<>();
-        message.put("role", role);
-        message.put("content", content == null ? "" : content);
-        return message;
+    private int totalChars() {
+        int total = 0;
+        for (Turn turn : turns) {
+            total += turn.user.codePointCount(0, turn.user.length())
+                    + turn.assistant.codePointCount(0, turn.assistant.length());
+        }
+        return total;
     }
 
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> freeze(Map<String, Object> message) {
-        Map<String, Object> copy = new LinkedHashMap<>();
-        for (Map.Entry<String, Object> entry : message.entrySet()) {
-            Object value = entry.getValue();
-            if (value instanceof Map) {
-                copy.put(entry.getKey(), freeze((Map<String, Object>) value));
-            } else if (value instanceof List) {
-                List<Object> values = new ArrayList<>();
-                for (Object item : (List<?>) value) {
-                    values.add(item instanceof Map
-                            ? freeze((Map<String, Object>) item) : item);
-                }
-                copy.put(entry.getKey(), Collections.unmodifiableList(values));
-            } else {
-                copy.put(entry.getKey(), value);
-            }
-        }
-        return Collections.unmodifiableMap(copy);
+    private static String truncate(String value, int max) {
+        if (value.codePointCount(0, value.length()) <= max) return value;
+        return value.substring(0, value.offsetByCodePoints(0, max));
     }
 }

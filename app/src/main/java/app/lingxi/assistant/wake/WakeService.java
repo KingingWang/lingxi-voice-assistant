@@ -125,7 +125,7 @@ public final class WakeService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && mainHandler != null) {
             if (ACTION_TEST_WAKE.equals(intent.getAction())) {
-                mainHandler.post(() -> beginAssistantWake("test wake"));
+                mainHandler.post(() -> beginAssistantWake("test wake", false));
             } else if (ACTION_TEST_TEXT.equals(intent.getAction())) {
                 String text = intent.getStringExtra(EXTRA_TEXT);
                 mainHandler.post(() -> handleTestText(text));
@@ -224,10 +224,10 @@ public final class WakeService extends Service {
 
     private void handleStockWake(String message) {
         if (!running || mainHandler == null) return;
-        mainHandler.post(() -> beginAssistantWake(message));
+        mainHandler.post(() -> beginAssistantWake(message, true));
     }
 
-    private void beginAssistantWake(String message) {
+    private void beginAssistantWake(String message, boolean realWake) {
         if (!running) return;
         wakeCount++;
         cancelAsrTimeout();
@@ -246,6 +246,7 @@ public final class WakeService extends Service {
         asrRetries = 0;
         if (startRecognition(generation, false)) {
             scheduleAsrTimeout(generation, false);
+            if (realWake) assistantController.prefetch(generation);
         }
     }
 

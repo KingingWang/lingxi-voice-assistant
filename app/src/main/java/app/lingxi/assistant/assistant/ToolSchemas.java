@@ -22,11 +22,6 @@ final class ToolSchemas {
                 "调用夏杰原生能力。戏曲搜索和播放禁止使用；返回只代表已发送，不代表执行成功。",
                 object(sharjeckProps, "text"), true));
 
-        Map<String, Object> observeProps = Json.obj();
-        tools.add(new ToolSpec("screen_observe",
-                "仅在尚未进入屏幕任务时请求画面；进入后每次模型请求会自动刷新截图，无需重复调用。",
-                object(observeProps)));
-
         Map<String, Object> tapProps = Json.obj();
         tapProps.put("node_id", schema("string", "优先使用本次截图中的节点编号"));
         tapProps.put("x", schema("number", "无节点时使用的0-999横坐标"));

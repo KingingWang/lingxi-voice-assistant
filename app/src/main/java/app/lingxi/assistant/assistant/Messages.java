@@ -1,5 +1,6 @@
 package app.lingxi.assistant.assistant;
 
+import app.lingxi.assistant.config.ConversationHistory;
 import app.lingxi.assistant.llm.ChatResponse;
 import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.util.Json;
@@ -7,9 +8,24 @@ import app.lingxi.assistant.util.Json;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 final class Messages {
     private Messages() { }
+
+    /** Render the system once per task; no user wording controls inventory inclusion. */
+    static List<Map<String, Object>> initial(String template, String capabilities,
+            Supplier<String> installedApps, String memory, List<ConversationHistory.Turn> history,
+            String user) {
+        List<Map<String, Object>> messages = new ArrayList<>();
+        messages.add(text("system", AssistantPrompt.build(template, capabilities, installedApps.get(), memory)));
+        for (ConversationHistory.Turn turn : history) {
+            messages.add(text("user", turn.user));
+            messages.add(text("assistant", turn.assistant));
+        }
+        messages.add(text("user", user));
+        return messages;
+    }
 
     static Map<String, Object> text(String role, String text) {
         return Json.obj("role", role, "content", text == null ? "" : text);

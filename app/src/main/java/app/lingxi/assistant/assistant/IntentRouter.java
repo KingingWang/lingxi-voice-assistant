@@ -6,7 +6,7 @@ import app.lingxi.assistant.safety.CommandSafety;
 
 /**
  * Pure-Java local intent classification shared by the wake fast path, the Sharjeck
- * fallback policy, and the visual/single-action tool gates.
+ * fallback policy, and the single-action confirmation policy.
  *
  * <p>Every method is conservative in the same direction: uncertain text is routed to the
  * model (or refused), never fast-pathed into a device command. The fast path returns the
@@ -129,7 +129,7 @@ final class IntentRouter {
         String value = CommandSafety.normalize(text);
         if (value.isEmpty() || isCancel(value) || containsAny(value, NEGATION_TERMS)
                 || containsAny(value, COMPOUND_TERMS) || wantsMemory(value)
-                || needsInitialVisual(value) || ContentRouting.isOperaRequest(value)) {
+                || explicitlyTargetsScreen(value) || ContentRouting.isOperaRequest(value)) {
             return null;
         }
         boolean weather = value.contains("天气");
@@ -232,7 +232,7 @@ final class IntentRouter {
         }
         if (containsAny(normalized, CONNECTIVITY_TERMS)) return false;
         if (ContentRouting.isOperaRequest(value) || wantsMemory(value)
-                || needsInitialVisual(value)) {
+                || explicitlyTargetsScreen(value)) {
             return false;
         }
         // "电视无法上网怎么办" is a help question; only weather questions stay native.
@@ -242,44 +242,9 @@ final class IntentRouter {
         return containsAny(normalized, NATIVE_TERMS);
     }
 
-    /** True when the task must see the screen before the first model turn. */
-    static boolean needsInitialVisual(String text) {
-        // Knowledge/help questions that merely mention the screen ("关于电视屏幕如何维修")
-        // are answered from context and must not start the screenshot flow.
-        if (wantsMemory(text) || containsAny(CommandSafety.normalize(text), NEGATION_TERMS)) {
-            return false;
-        }
-        if (isInformationQuestion(text) && !CommandSafety.normalize(text).matches(
-                ".*(看看|读一下|看一下|读出|帮我看|告诉我)(屏幕|画面).*")) {
-            return false;
-        }
-        String value = text == null ? "" : text;
+    /** Excludes UI commands from native fallback and local information prefetch, not capture. */
+    private static boolean explicitlyTargetsScreen(String value) {
         return value.matches(".*(屏幕|画面|图标|按钮|点击|点一下|点下|选第|点第|按一下|按第|滑动|滑一下).*");
-    }
-
-    /** True when visual tools may be offered: screen wording, opera flow, or video search. */
-    static boolean isVisualRequest(String text) {
-        if (needsInitialVisual(text) || ContentRouting.isOperaRequest(text)) {
-            return true;
-        }
-        if (isInformationQuestion(text) || wantsMemory(text)
-                || containsAny(CommandSafety.normalize(text), NEGATION_TERMS)) return false;
-        String core = stripPolite(CommandSafety.normalize(text));
-        if (core.matches(".*(电影|电视剧|连续剧|纪录片|动画片|全屏).*")) {
-            return true;
-        }
-        return !core.contains("听")
-                && core.matches("(我想看|我要看|想看|要看|帮我找|找一下|找个|找部|找一个|找一部|"
-                + "搜索|搜一下|搜个|放个|放一个|放部|来一个|来一部|点播|我要点播).+");
-    }
-
-    /** Permission to describe a frame is not permission to interact with it. */
-    static boolean mayActOnScreen(String text) {
-        if (!isVisualRequest(text)) return false;
-        if (!needsInitialVisual(text)) return true;
-        String value = CommandSafety.normalize(text);
-        return !isInformationQuestion(text)
-                && value.matches(".*(点击|点一下|点下|点第|按|滑|选|打开|播放|关闭|全屏|返回|切换).*");
     }
 
     /** True for a single tap/swipe request, tolerant of polite prefixes ("帮我点一下右上角"). */

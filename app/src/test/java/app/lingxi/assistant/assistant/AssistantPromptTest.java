@@ -4,7 +4,11 @@ import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import app.lingxi.assistant.config.ConversationHistory;
 import app.lingxi.assistant.prompt.PromptAssets;
 
 import static org.junit.Assert.assertEquals;
@@ -12,6 +16,36 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class AssistantPromptTest {
+    @Test public void everyTaskIncludesAppLabelsOnceBeforeCompleteTurnsAndUnchangedUser() {
+        ConversationHistory history = new ConversationHistory();
+        for (int i = 0; i < 10; i++) history.add("问" + i, "答" + i);
+        for (String user : new String[]{"明天天气怎么样", "还有呢", "打开应用"}) {
+            AtomicInteger calls = new AtomicInteger();
+            List<Map<String, Object>> prefix = Messages.initial(
+                    PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT), "能力",
+                    () -> { calls.incrementAndGet(); return "测试日历、测试相册"; },
+                    "", history.snapshot(), user);
+            assertEquals(1, calls.get());
+            assertEquals(22, prefix.size());
+            assertEquals("system", prefix.get(0).get("role"));
+            assertTrue(prefix.get(0).get("content").toString().contains("测试日历、测试相册"));
+            for (int i = 0; i < 10; i++) {
+                assertEquals(Messages.text("user", "问" + i), prefix.get(1 + 2 * i));
+                assertEquals(Messages.text("assistant", "答" + i), prefix.get(2 + 2 * i));
+            }
+            assertEquals(Messages.text("user", user), prefix.get(21));
+        }
+    }
+
+    @Test public void promptTreatsTheLastFrameAsUntrustedAndOptional() {
+        String prompt = PromptTestFiles.systemPrompt();
+        assertTrue(prompt.contains("每次请求都会尝试在最后自动附带一张最新截图"));
+        assertTrue(prompt.contains("节点编号仅对最新截图有效"));
+        assertTrue(prompt.contains("不得因为看到了画面就主动操作电视"));
+        assertTrue(prompt.contains("没有最新截图时不得声称看到画面"));
+        assertFalse(prompt.contains("screen_observe"));
+    }
+
     @Test public void videoPolicyPreventsDuplicateSearchAndLogin() {
         String prompt = PromptTestFiles.systemPrompt();
         assertTrue(prompt.contains("例如“我想听周杰伦的晴天”"));

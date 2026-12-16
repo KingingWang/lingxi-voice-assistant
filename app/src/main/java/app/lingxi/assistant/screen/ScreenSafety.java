@@ -30,7 +30,8 @@ public final class ScreenSafety {
 
     private static final String[] HARD_SENSITIVE_TERMS = {
             "密码", "验证码", "短信码", "校验码", "银行卡", "password", "otp", "pin码",
-            "扫码登录", "扫码登陆", "登录二维码", "登陆二维码", "二维码登录", "二维码登陆",
+            "扫码", "扫一扫", "二维码", "qrcode", "qr码", "请登录", "请登陆", "请先登录", "请先登陆",
+            "账号登录", "帐号登录", "手机登录", "手机号登录", "登录账号", "登录帐号",
             "支付", "授权确认", "授权支付", "免密支付"
     };
 
@@ -41,8 +42,7 @@ public final class ScreenSafety {
     /**
      * Credential-bearing content: password/OTP labels and QR-login/payment/authorization
      * prompts. These appear mostly on non-clickable static labels, so any occurrence makes
-     * the whole window unsafe to capture or act on; the model must stop and tell the user,
-     * and only the back/home key escape remains available. A bare "登录" tab without such
+     * the whole window unsafe to capture or act on, including back/home. A bare "登录" tab without such
      * prompt wording is deliberately not window-level: dismissing an optional popup
      * ("我不需要") must stay possible.
      */
@@ -83,7 +83,7 @@ public final class ScreenSafety {
     }
 
     public static void checkNodeText(String text) {
-        if (isForbiddenTarget(text)) {
+        if (isForbiddenTarget(text) || isHardSensitive(text)) {
             throw new ScreenSafetyException("screen target is not allowed");
         }
     }

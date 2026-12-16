@@ -94,22 +94,10 @@ public final class IntentRouterTest {
                 IntentRouter.mayFallback("播放西游记"));
     }
 
-    @Test public void questionsAboutTheScreenDoNotStartTheVisualFlow() {
-        assertFalse(IntentRouter.needsInitialVisual("关于电视屏幕如何维修"));
-        assertFalse(IntentRouter.needsInitialVisual("电视画面闪烁是怎么回事"));
-        assertTrue(IntentRouter.needsInitialVisual("按一下确定"));
-        assertTrue(IntentRouter.needsInitialVisual("帮我点一下右上角"));
-        assertTrue(IntentRouter.needsInitialVisual("能不能帮我点一下屏幕"));
-        assertFalse(IntentRouter.needsInitialVisual("今天天气怎么样"));
-    }
-
-    @Test public void visualRequestsCoverOperaAndVideoSearch() {
-        assertTrue(IntentRouter.isVisualRequest("我想看西游记"));
-        assertTrue(IntentRouter.isVisualRequest("播放电影少林寺"));
-        assertTrue(IntentRouter.isVisualRequest("播放河南坠子并全屏播放"));
-        assertTrue(IntentRouter.isVisualRequest("点击屏幕左上角"));
-        assertFalse(IntentRouter.isVisualRequest("我想听周杰伦的歌"));
-        assertFalse(IntentRouter.isVisualRequest("今天天气怎么样"));
+    @Test public void neverForwardsScreenActionsVerbatimToNativeService() {
+        assertFalse(IntentRouter.mayFallback("按一下确定"));
+        assertFalse(IntentRouter.mayFallback("点击播放按钮"));
+        assertFalse(IntentRouter.mayFallback("帮我看看屏幕上是什么"));
     }
 
     @Test public void politeSingleActionsStaySingleActions() {
@@ -123,11 +111,7 @@ public final class IntentRouterTest {
 
     @Test public void detectsExplicitMemoryRequests() {
         assertTrue(IntentRouter.wantsMemory("记住我喜欢京剧"));
-        assertFalse(IntentRouter.isVisualRequest("记住我喜欢京剧"));
         assertFalse(IntentRouter.wantsMemory("不要记住我的偏好"));
-        assertFalse(IntentRouter.isVisualRequest("不要点一下按钮"));
-        assertFalse(IntentRouter.isVisualRequest("这部电影讲的是什么"));
-        assertTrue(IntentRouter.needsInitialVisual("帮我看看屏幕上是什么"));
         assertTrue(IntentRouter.isCancel("我说错了"));
         assertTrue(IntentRouter.wantsMemory("以后都给我放中央一台"));
         assertFalse(IntentRouter.wantsMemory("播放京剧"));

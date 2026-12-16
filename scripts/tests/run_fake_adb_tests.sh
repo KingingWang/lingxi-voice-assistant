@@ -207,6 +207,10 @@ t_migration_happy() {
       || { note 'GID placeholder not substituted'; ok=0; }
     grep -q '10123' "$DEV/vendor/bin/lingxi-screen-bridge" \
       || { note 'GID not written into bridge'; ok=0; }
+    grep -q 'capture stream' "$DEV/vendor/bin/lingxi-screen-bridge" \
+      || { note 'stream protocol missing from installed bridge'; ok=0; }
+    ! grep -q 'screencap -j' "$DEV/vendor/bin/lingxi-screen-bridge" \
+      || { note 'legacy image-file protocol installed'; ok=0; }
   fi
   grep -Fxq "$NEW_PACKAGE" "$DEV/vendor/etc/tvbox-background-whitelist.conf" \
     || { note 'whitelist not updated'; ok=0; }
@@ -360,6 +364,7 @@ t_rollback_migration_happy() {
     || { note 'vendor watchdog not restored'; ok=0; }
   [ ! -f "$DEV/vendor/bin/lingxi-screen-bridge" ] \
     || { note 'lingxi screen bridge left behind'; ok=0; }
+  log_has 'rmdir /data/local/tmp/lingxi_screen_stream' || { note 'stream cleanup missing'; ok=0; }
   ! grep -q "$NEW_PACKAGE" "$DEV/vendor/etc/tvbox-background-whitelist.conf" \
     || { note 'whitelist not restored'; ok=0; }
   [ "$(cat "$DEV/settings/accessibility_enabled")" = "0" ] \
@@ -397,6 +402,7 @@ t_rollback_ignores_stale_temp_files() {
 t_rollback_upgrade_restores_prev_and_guards() {
   start_case rollback_upgrade
   preinstall_new "$DEV" 1
+  printf 'previous bridge protocol\n' > "$DEV/vendor/bin/lingxi-screen-bridge"
   printf 'previous apk payload\n' > "$DEV/pkg/$NEW_PACKAGE/base.apk"
   run_deploy >/dev/null; rc=$?
   ok=1
@@ -411,6 +417,8 @@ t_rollback_upgrade_restores_prev_and_guards() {
   [ -d "$DEV/pkg/$NEW_PACKAGE" ] || { note 'package disappeared during upgrade rollback'; ok=0; }
   grep -q 'previous apk payload' "$DEV/pkg/$NEW_PACKAGE/base.apk" \
     || { note 'installed APK is not the previous one'; ok=0; }
+  grep -qx 'previous bridge protocol' "$DEV/vendor/bin/lingxi-screen-bridge" \
+    || { note 'screen bridge not restored alongside previous APK'; ok=0; }
   log_has 'pm grant .*RECORD_AUDIO' || { note 'RECORD_AUDIO not restored'; ok=0; }
   log_has 'ctl.start sharjeck_wake_watchdog' || { note 'watchdog not restarted'; ok=0; }
   log_has 'ctl.start lingxi_network_guard' || { note 'network guard not restarted'; ok=0; }

@@ -2,7 +2,7 @@
 
 ## Source of truth
 
-Active · 2026-12-15 · Android TV。依据 [产品约束](README.md)、[启动页](app/src/main/java/app/lingxi/assistant/MainActivity.java)、[电视图标](app/src/main/res/drawable/ic_banner.xml) 和 [主题](app/src/main/res/values/styles.xml)。没有目标盒子实拍，以下尺寸为设计起点。
+Active · 2026-12-16 · Android TV。依据 [产品约束](README.md)、[启动页](app/src/main/java/app/lingxi/assistant/MainActivity.java)、[家人设置](app/src/main/java/app/lingxi/assistant/ui/SettingsView.java)、[电视图标](app/src/main/res/drawable/ic_banner.xml) 和 [主题](app/src/main/res/values/styles.xml)。没有目标盒子实拍，以下尺寸为设计起点。
 
 ## Brand
 
@@ -43,6 +43,8 @@ Active · 2026-12-15 · Android TV。依据 [产品约束](README.md)、[启动�
 ## Interaction states
 
 缺权限时提供授权操作；模型未配置仍可基础控制。验证中禁止重复提交，失败保留可用配置，慢任务至多提示一次，新唤醒停止旧反馈。
+
+全程看图默认关闭，旧版按需授权不能代替新授权。开关与自检说明须明确：真实唤醒在识别期间可预采集，每次助手模型请求都尝试发送最新画面和可点击节点；敏感页面或截图失败时不提供屏幕操作。试说和连接测试不发送画面。
 
 ## Content voice
 

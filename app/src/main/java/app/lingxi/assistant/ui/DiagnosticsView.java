@@ -70,7 +70,7 @@ public final class DiagnosticsView extends ScrollView {
                 model ? "已填写地址和密钥；请在家人设置中“验证连接”确认服务可用"
                         : "未配置时仅支持部分原生指令。");
         addRow("看图授权", settings.isScreenEnabled() ? "已允许" : "已关闭", TvUi.COLOR_MUTED,
-                "可在家人设置中选择是否允许向模型发送屏幕内容。");
+                "开启后唤醒时会预采集，每次助手模型请求都尝试发送当前画面和可点击节点。");
         boolean bridge = ScreenController.isBridgeAvailable();
         addRow("屏幕控制桥接", bridge ? "目录可访问（未验证）" : "不可用",
                 bridge ? TvUi.COLOR_OK : TvUi.COLOR_MUTED,

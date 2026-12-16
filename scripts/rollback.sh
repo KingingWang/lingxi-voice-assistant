@@ -46,6 +46,8 @@ adb_shell setprop ctl.stop lingxi_network_guard || true
 adb_shell setprop ctl.stop lingxi_screen_bridge || true
 adb_shell 'ps -ef | grep -F "/vendor/bin/lingxi-network-guard" | grep -v grep | while read -r user pid rest; do kill "$pid"; done' || true
 adb_shell 'ps -ef | grep -F "/vendor/bin/lingxi-screen-bridge" | grep -v grep | while read -r user pid rest; do kill "$pid"; done' || true
+# The old bridge may not know about the stream directory. Only remove it if empty.
+adb_shell 'rmdir /data/local/tmp/lingxi_screen_stream 2>/dev/null' || true
 }
 # Remove stale staging files so optional backups marked "absent" can never restore
 # leftover content from an earlier run.

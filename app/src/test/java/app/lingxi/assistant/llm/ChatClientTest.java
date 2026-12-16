@@ -83,7 +83,7 @@ public final class ChatClientTest {
     }
 
     @Test
-    public void httpErrorsKeepStatusAndBoundedDiagnostic() throws IOException {
+    public void httpErrorsKeepStatusButNeverIncludeReflectedBodyData() throws IOException {
         String body = "{\"error\":{\"message\":\"visual request rejected: "
                 + "012345678901234567890123456789012345678901234567890123456789"
                 + "012345678901234567890123456789012345678901234567890123456789\"}}";
@@ -98,8 +98,7 @@ public final class ChatClientTest {
                 fail("HTTP 400 must fail");
             } catch (IOException expected) {
                 assertTrue(expected.getMessage().contains("HTTP 400"));
-                assertTrue(expected.getMessage().contains("visual request rejected"));
-                assertTrue(expected.getMessage().length() < 160);
+                assertEquals("HTTP 400 (attempt 1/4)", expected.getMessage());
             }
         }
     }

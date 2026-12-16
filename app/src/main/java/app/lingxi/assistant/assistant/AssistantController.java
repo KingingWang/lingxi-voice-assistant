@@ -9,7 +9,6 @@ import android.util.Log;
 import android.view.WindowManager;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -26,12 +25,10 @@ import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.llm.ChatResponse;
 import app.lingxi.assistant.llm.ToolCall;
-import app.lingxi.assistant.llm.ToolSpec;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.prompt.PromptAssets;
 import app.lingxi.assistant.screen.ScreenController;
 import app.lingxi.assistant.sharjeck.SharjeckClient;
-import app.lingxi.assistant.util.Json;
 
 /** Android lifecycle and side-effect boundary. TaskRunner owns the routing policy. */
 public final class AssistantController {
@@ -42,6 +39,7 @@ public final class AssistantController {
     private static final String TAG = "LingxiController";
     private final TaskGate gate = new TaskGate();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService captures = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final StatusListener listener;
@@ -84,13 +82,23 @@ public final class AssistantController {
         return generation;
     }
 
+    /** Only the stock wake path, never the microphone check or a text injection. */
+    public synchronized void prefetch(long generation) {
+        if (!active(generation) || current.budget != null || port != null
+                || !current.visual || !current.settings.configured()) return;
+        port = new AndroidPort(current);
+        port.frames.start();
+    }
+
     public synchronized void handleText(long generation, String text) {
-        if (!active(generation) || current.budget != null || text == null || text.trim().isEmpty()) {
+        if (!active(generation) || current.budget != null) return;
+        if (text == null || text.trim().isEmpty()) {
+            terminate(true);
             return;
         }
         TaskSession task = current;
         task.budget = new TaskBudget(task.clock.getAsLong());
-        AndroidPort device = new AndroidPort(task);
+        AndroidPort device = port != null ? port : new AndroidPort(task);
         port = device;
         status(task, "正在处理");
         scheduleExpiry(task);
@@ -114,6 +122,7 @@ public final class AssistantController {
         gate.begin();
         nativeClient.stopSpeech();
         worker.shutdownNow();
+        captures.shutdownNow();
         scheduler.shutdownNow();
     }
 
@@ -127,7 +136,7 @@ public final class AssistantController {
         if (current.reminder != null) current.reminder.cancel(false);
         current.token.cancel();
         if (interrupt && current.worker != null) current.worker.cancel(true);
-        if (port != null) port.screen.cancel();
+        if (port != null) port.closeScreen();
         port = null;
         current = null;
     }
@@ -145,6 +154,8 @@ public final class AssistantController {
         } catch (RuntimeException e) {
             Log.w(TAG, "task stopped: " + e.getClass().getSimpleName());
             reply = runner.incomplete();
+        } finally {
+            device.closeScreen();
         }
         complete(task, user, reply);
     }
@@ -156,11 +167,10 @@ public final class AssistantController {
             return;
         }
         boolean delivered = reply.isEmpty() || nativeClient.speak(reply);
-        if (delivered && task.effect != TaskSession.Effect.REJECTED && !IntentRouter.isCancel(user)) {
+        String historyReply = task.historyReply(reply);
+        if (delivered && !historyReply.isEmpty()) {
             prepareHistory(task);
-            task.transcript.add(Messages.text("assistant",
-                    reply.isEmpty() ? "指令已发送，结果未核实" : reply));
-            history.add(task.transcript);
+            history.add(user, historyReply);
             lastTurn = task.clock.getAsLong();
         }
         status(task, delivered ? "正在等待唤醒" : "播报不可用，请检查语音服务");
@@ -168,7 +178,7 @@ public final class AssistantController {
     }
 
     private void prepareHistory(TaskSession task) {
-        if (!scope.equals(task.settings.scope) || task.clock.getAsLong() - lastTurn > 120_000L) {
+        if (!scope.equals(task.settings.scope) || task.clock.getAsLong() - lastTurn >= 120_000L) {
             history.clear();
             scope = task.settings.scope;
         }
@@ -201,7 +211,10 @@ public final class AssistantController {
         final TaskSession task;
         final MemoryStore memory;
         final ScreenController screen;
+        final FrameSlot<ScreenController.Observation> frames;
         ChatClient client;
+        private boolean screenClosed;
+        private long frameWaitMs;
 
         AndroidPort(TaskSession task) {
             this.task = task;
@@ -210,13 +223,27 @@ public final class AssistantController {
             WindowManager windows = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
             if (windows != null) windows.getDefaultDisplay().getRealMetrics(metrics);
             screen = new ScreenController(metrics.widthPixels, metrics.heightPixels);
-            screen.beginTask(task.token, task::remaining,
+            screen.beginTask(task.token, () -> task.budget == null ? 6000L : task.remaining(),
                     () -> task.budget.tryScreenAction(task.clock.getAsLong()));
+            frames = new FrameSlot<>(captures,
+                    () -> !task.token.isCancelled() && gate.isActive(task.generation),
+                    () -> {
+                        if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
+                        return screen.observe();
+                    }, screen::canReuseObservation, screen::clearObservation);
+        }
+
+        synchronized void closeScreen() {
+            if (screenClosed) return;
+            screenClosed = true;
+            frames.close();
+            screen.cancel();
         }
 
         @Override public boolean send(String command) {
             synchronized (AssistantController.this) {
                 task.check();
+                if (client == null) closeScreen(); // Local fast path: discard the ASR preview now.
                 return nativeClient.execute(command);
             }
         }
@@ -246,65 +273,56 @@ public final class AssistantController {
                 throw new IllegalStateException("Prompt assets unavailable", e);
             }
             client = new ChatClient(task.settings.url, task.settings.key);
-            List<Map<String, Object>> messages = new ArrayList<>();
-            String apps = user.matches(".*(应用|打开|启动|进入).*") ? InstalledApps.prompt(context) : "";
-            messages.add(Messages.text("system",
-                    AssistantPrompt.build(template, capabilities, apps, memory.prompt())));
+            List<ConversationHistory.Turn> previous;
             synchronized (AssistantController.this) {
                 task.check();
                 prepareHistory(task);
-                int historyMessages = 0;
-                int historyToolResults = 0;
-                List<ConversationHistory.Turn> turns = history.snapshot();
-                for (ConversationHistory.Turn turn : turns) {
-                    messages.addAll(turn.messages);
-                    historyMessages += turn.messages.size();
-                    for (Map<String, Object> message : turn.messages) {
-                        if ("tool".equals(message.get("role"))) historyToolResults++;
-                    }
-                }
-                Log.i(TAG, "history turns=" + turns.size()
-                        + "; messages=" + historyMessages
-                        + "; toolResults=" + historyToolResults);
+                previous = history.snapshot();
             }
-            messages.add(Messages.text("user", user));
-            return messages;
+            return Messages.initial(template, capabilities, () -> InstalledApps.prompt(context),
+                    memory.prompt(), previous, user);
         }
 
         @Override public Map<String, McpTool> discover(String user) {
             return tools.discover(task, user);
         }
 
-        @Override public ChatResponse ask(List<Map<String, Object>> messages, List<ToolSpec> offered)
-                throws IOException {
+        @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
             task.check();
             long start = task.clock.getAsLong();
-            ChatResponse response = client.stream(messages, offered, task.settings.model,
-                    task.token, task.remaining(), () -> {
-                        task.check();
-                        if (task.visual) {
-                            if (!settings.isScreenEnabled()) throw new SecurityException("revoked");
-                            screen.assertObservationAllowed();
-                        }
-                    });
-            Log.i(TAG, "model ms=" + (task.clock.getAsLong() - start)
+            frameWaitMs = 0;
+            ChatResponse response = client.stream(source, task.settings.model, task.token,
+                    task.remaining());
+            Log.i(TAG, "model ms=" + (task.clock.getAsLong() - start - frameWaitMs)
+                    + "; frameWaitMs=" + frameWaitMs
                     + "; promptTokens=" + response.getPromptTokens()
                     + "; cacheHit=" + response.getPromptCacheHitTokens()
                     + "; cacheMiss=" + response.getPromptCacheMissTokens());
             return response;
         }
 
-        @Override public void observe(List<Map<String, Object>> messages) {
-            if (!settings.isScreenEnabled()) throw new SecurityException("screen permission revoked");
-            for (Map<String, Object> message : messages) {
-                if ("user".equals(message.get("role")) && message.get("content") instanceof List) {
-                    message.put("content", "较早的截图已省略，只参考最新画面。");
-                }
+        @Override public Map<String, Object> observe() {
+            task.check();
+            if (!settings.mayShareScreen(task.settings) || task.remaining() < 1800L) {
+                frames.close();
+                throw new IllegalStateException("capture unavailable");
             }
-            Map<String, Object> metadata = screen.observe().toMap();
-            String image = (String) metadata.remove("image");
-            messages.add(Messages.screenshot("最新画面，节点仅本轮有效。操作后必须看图确认。\n"
-                    + Json.write(metadata), image));
+            long start = task.clock.getAsLong();
+            try {
+                return frames.take(Math.min(7000L, task.remaining() - 1500L)).toMap();
+            } finally {
+                frameWaitMs += task.clock.getAsLong() - start;
+            }
+        }
+
+        @Override public void checkFrame() {
+            if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
+            screen.assertObservationAllowed();
+        }
+
+        @Override public void releaseFrame(boolean retainBinding) {
+            if (retainBinding) screen.releaseImage();
+            else screen.clearObservation();
         }
 
         @Override public void awaitChange(long limitMs) {
@@ -312,7 +330,7 @@ public final class AssistantController {
         }
 
         @Override public String act(ToolCall call) {
-            if (!settings.isScreenEnabled()) throw new SecurityException("screen permission revoked");
+            if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
             task.check();
             switch (call.getName()) {
                 case "screen_key":
@@ -338,8 +356,7 @@ public final class AssistantController {
                         + "; resultChars=" + result.length());
                 return result;
             } catch (IOException error) {
-                Log.w(TAG, "direct weather unavailable: "
-                        + error.getClass().getSimpleName() + "; reason=" + safeReason(error));
+                Log.w(TAG, "direct weather unavailable: " + error.getClass().getSimpleName());
                 throw error;
             }
         }
@@ -349,12 +366,10 @@ public final class AssistantController {
             try {
                 String result = information.news(category, task.token,
                         Math.min(6_000L, task.remaining()));
-                Log.i(TAG, "direct news category=" + (category == null ? "latest" : category)
-                        + "; resultChars=" + result.length());
+                Log.i(TAG, "direct news resultChars=" + result.length());
                 return result;
             } catch (IOException error) {
-                Log.w(TAG, "direct news unavailable: "
-                        + error.getClass().getSimpleName() + "; reason=" + safeReason(error));
+                Log.w(TAG, "direct news unavailable: " + error.getClass().getSimpleName());
                 throw error;
             }
         }
@@ -362,11 +377,5 @@ public final class AssistantController {
         private double number(ToolCall call, String name) {
             return ((Number) call.getArguments().get(name)).doubleValue();
         }
-    }
-
-    private static String safeReason(IOException error) {
-        String reason = error.getMessage() == null ? "" : error.getMessage()
-                .replaceAll("\\s+", " ").trim();
-        return reason.length() <= 80 ? reason : reason.substring(0, 80);
     }
 }

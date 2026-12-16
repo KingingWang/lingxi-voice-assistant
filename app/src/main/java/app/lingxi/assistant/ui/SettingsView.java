@@ -110,12 +110,15 @@ public final class SettingsView extends ScrollView {
 
         content.addView(TvUi.section(context, "屏幕控制"));
         screenEnabledBox = new CheckBox(context);
-        screenEnabledBox.setText("允许向所选模型发送屏幕截图和节点，并控制电视（默认关闭）");
+        screenEnabledBox.setText("允许每次助手模型请求都发送最新截图和可点击节点，并控制电视（默认关闭）");
         screenEnabledBox.setTextSize(18f);
         screenEnabledBox.setTextColor(TvUi.COLOR_TEXT);
         screenEnabledBox.setFocusable(true);
         screenEnabledBox.setChecked(settings.isScreenEnabled());
         content.addView(screenEnabledBox, TvUi.fillMargin(context, 8));
+        content.addView(TvUi.text(context, "唤醒后可在识别期间预先截图。普通问答也会发送画面给所选模型。"
+                + "敏感页面或截图不可用时不发送画面，也不操作屏幕。试说、验证连接不发图。",
+                18f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 12));
         Button accessibilityButton = TvUi.button(context, "开启屏幕节点读取（无障碍）");
         accessibilityButton.setOnClickListener(v ->
                 context.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));

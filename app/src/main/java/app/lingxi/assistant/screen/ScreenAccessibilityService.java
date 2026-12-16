@@ -89,13 +89,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         super.onDestroy();
     }
 
-    /** Builds a fresh node index from the current window. */
+    /** Returns null if the active window disappeared, not an empty but usable scan. */
     public NodeIndex observeNodes(int width, int height) {
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            // Unknown window: no verifiable coverage, callers must fail closed.
-            return new NodeIndex(new ArrayList<Node>(), false, false, new ArrayList<int[]>());
-        }
+        if (root == null) return null;
         Scan scan = new Scan();
         int[] visited = new int[1];
         long deadline = android.os.SystemClock.elapsedRealtime() + OBSERVE_BUDGET_MS;

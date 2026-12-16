@@ -3,10 +3,17 @@ package app.lingxi.assistant.config;
 import org.junit.Test;
 
 import java.util.Collections;
+import app.lingxi.assistant.util.Json;
 
 import static org.junit.Assert.*;
 
 public class AppSettingsTest {
+    @Test public void oldOnDemandConsentDoesNotAuthorizeEveryRequest() {
+        assertFalse(new AppSettings.Snapshot(Json.obj()).screenEnabled);
+        assertFalse(new AppSettings.Snapshot(Json.obj("screen_enabled", true)).screenEnabled);
+        assertTrue(new AppSettings.Snapshot(Json.obj("screen_all_requests", true)).screenEnabled);
+    }
+
     private static String validate(String url, String key, String mcp) {
         return AppSettings.validationError(url, key, "model", mcp, Collections.emptyMap());
     }
