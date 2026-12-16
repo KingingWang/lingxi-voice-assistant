@@ -18,6 +18,8 @@ public final class NodeIndex {
         private final int id;
         private final String text;
         private final String description;
+        private final String ownText;
+        private final String ownDescription;
         private final boolean clickable;
         private final boolean focused;
         private final boolean selected;
@@ -44,9 +46,19 @@ public final class NodeIndex {
         public Node(int id, String text, String description, boolean clickable,
                     boolean focused, boolean selected, boolean enabled, boolean visible,
                     int left, int top, int right, int bottom) {
+            this(id, text, description, text, description, clickable, focused, selected,
+                    enabled, visible, left, top, right, bottom);
+        }
+
+        /** Separate own labels from effective labels aggregated from descendant views. */
+        public Node(int id, String text, String description, String ownText,
+                    String ownDescription, boolean clickable, boolean focused, boolean selected,
+                    boolean enabled, boolean visible, int left, int top, int right, int bottom) {
             this.id = id;
             this.text = text == null ? "" : text;
             this.description = description == null ? "" : description;
+            this.ownText = ownText == null ? "" : ownText;
+            this.ownDescription = ownDescription == null ? "" : ownDescription;
             this.clickable = clickable;
             this.focused = focused;
             this.selected = selected;
@@ -68,6 +80,14 @@ public final class NodeIndex {
 
         public String getDescription() {
             return description;
+        }
+
+        public String getOwnText() {
+            return ownText;
+        }
+
+        public String getOwnDescription() {
+            return ownDescription;
         }
 
         public boolean isClickable() {
@@ -278,7 +298,7 @@ public final class NodeIndex {
         for (Node node : nodes) {
             if (node.text.matches("第0*1集")) episodes = true;
             if ("快速搜索".equals(node.text)) detailControls = true;
-            boolean blank = node.text.isEmpty() && node.description.isEmpty();
+            boolean blank = node.ownText.isEmpty() && node.ownDescription.isEmpty();
             boolean upperLeft = node.left < width / 2 && node.top < height / 2;
             boolean large = node.right - node.left >= width / 5
                     && node.bottom - node.top >= height / 6;

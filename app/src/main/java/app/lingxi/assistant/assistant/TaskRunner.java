@@ -17,6 +17,7 @@ import app.lingxi.assistant.llm.ToolSpec;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.safety.CommandSafety;
 import app.lingxi.assistant.screen.ActionFeedback;
+import app.lingxi.assistant.screen.ScreenSafety;
 import app.lingxi.assistant.util.Json;
 
 import static app.lingxi.assistant.assistant.TaskSession.Effect;
@@ -27,6 +28,8 @@ final class TaskRunner {
 
     interface Port {
         boolean send(String command);
+        /** Native dispatch that is followed by a visual review; keeps the frame pipeline open. */
+        default boolean sendForVisualTask(String command) { return send(command); }
         boolean remember(String preference);
         void extend();
         List<Map<String, Object>> initial(String user);
@@ -42,10 +45,14 @@ final class TaskRunner {
 
         /** Optional visual progress. It never changes routing, tools or model messages. */
         default void progress(FeedbackEvent.Type type, String payload) { }
+        default void trace(String message) { }
 
         /** Dual-loop hooks. Defaults keep the baseline port and existing tests source-compatible. */
         default app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
             return null;
+        }
+        default app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
+            return currentFacts(goal);
         }
         default app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
             return null;
@@ -67,6 +74,7 @@ final class TaskRunner {
     private final VideoSkill videoSkill;
     private final LoopGuard loopGuard;
     private long outcomeMarker;
+    private int screenActions;
     private boolean waitHandled;
     private boolean guardedWait;
 
@@ -101,8 +109,33 @@ final class TaskRunner {
         String fast = IntentRouter.fastCommand(user, task.settings.favorites, directCommands);
         if (!fast.isEmpty()) return sendOnce(fast);
         if (!task.settings.configured()) return unavailable();
+        if (opera && OperaSkill.category(user).isEmpty()) {
+            return "这个戏曲分类还没有适配，请换个具体分类再试。";
+        }
         if (opera && !task.visual) return "请先让家人在设置中开启看图功能。";
-        if (opera) port.extend();
+        if (opera) {
+            port.extend();
+            try {
+                String launchFailure = launchOperaApp();
+                if (!launchFailure.isEmpty()) return launchFailure;
+                String playbackFailure = OperaSkill.play(port, user, task);
+                if (!playbackFailure.isEmpty()) return playbackFailure;
+                screenActions = OperaSkill.COMPLETED_ACTIONS;
+                // The deterministic inner loop already dispatched both taps. The outer
+                // model owns only fresh-frame review, never a duplicate category/video tap.
+                task.reviewOnly = true;
+                task.confirmationOnly = true;
+            } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
+                throw stopped;
+            } catch (ScreenSafety.ScreenSafetyException | SecurityException blocked) {
+                task.outcome = FeedbackEvent.Type.REJECTED;
+                task.effect = Effect.REJECTED;
+                return "当前页面需要您手动处理。";
+            } catch (RuntimeException uncertain) {
+                task.effect = Effect.UNKNOWN;
+                return incomplete();
+            }
+        }
         try {
             return modelLoop();
         } catch (ChatClient.ProtocolException e) {
@@ -154,6 +187,9 @@ final class TaskRunner {
                 }
                 String answer = ExecutionPolicy.speech(response.getContent());
                 String finish = response.getFinishReason();
+                if (opera && screenActions < 2 && !isOperaFailure(answer)) {
+                    return incomplete();
+                }
                 if (!answer.isEmpty()) answer = OutcomePolicy.finalReply(task, answer);
                 task.completed = !answer.isEmpty() && (finish.isEmpty() || "stop".equals(finish));
                 if (!task.completed) return incomplete();
@@ -346,6 +382,14 @@ final class TaskRunner {
     private List<ToolSpec> tools(Map<String, McpTool> remote, boolean frameReady) {
         if (task.confirmationOnly) return Collections.emptyList();
         List<ToolSpec> offered = new ArrayList<>();
+        if (opera) {
+            if (frameReady) {
+                for (ToolSpec tool : ToolSchemas.baseTools()) {
+                    if (tool.getName().startsWith("screen_")) offered.add(tool);
+                }
+            }
+            return offered;
+        }
         if (mode.offersVideoGoal() && frameReady && task.goal != null && !task.skillEntered
                 && !task.reviewOnly && videoSkill.next(task.goal,
                 port.currentFacts(task.goal), task.notebook).kind
@@ -385,6 +429,7 @@ final class TaskRunner {
         String name = call.getName();
         String text = call.argumentString("text");
         if ("sharjeck_execute".equals(name)) {
+            if (opera) return reject("这个操作我不能执行。");
             boolean observe = Boolean.TRUE.equals(call.getArguments().get("observe_after"));
             if (!IntentRouter.allowsNative(text)) return reject("我不能这样操作。");
             if (observe && !task.visual) return reject("看图功能暂时不可用。");
@@ -495,6 +540,7 @@ final class TaskRunner {
         String result;
         try {
             result = port.act(call);
+            screenActions++;
             task.submitted = true;
             if (stepId > 0) task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.SENT);
         } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
@@ -533,8 +579,36 @@ final class TaskRunner {
         return null;
     }
 
+    /** The opera route is already certain: do not spend a model turn discovering the app. */
+    private String launchOperaApp() {
+        long before = port.markBeforeAction();
+        String failure = sendOnce("打开戏曲多多", true);
+        if (!failure.isEmpty()) return failure;
+        task.review = true;
+        task.reviewAnnounced = false;
+        port.progress(FeedbackEvent.Type.WAIT_SCREEN, "");
+        if (mode.guardsActions()) port.awaitOutcome(before, 3000L, false);
+        else port.awaitChange(3000L);
+        // Cold start has two real windows (splash and main). The first change wait is
+        // allowed to finish after a quiet splash, so give the main window its own bounded
+        // settling window before any screenshot is attempted.
+        long mainWindow = port.markBeforeAction();
+        if (mode.guardsActions()) port.awaitOutcome(mainWindow, 1800L, false);
+        else port.awaitChange(1800L);
+        // The ASR prefetch belongs to the previous window. The first model request must
+        // capture the opera app itself, never reuse a frame from before the launch.
+        port.releaseFrame(false);
+        return "";
+    }
+
     private String sendOnce(String command) {
-        if (opera || command.length() > 400 || CommandSafety.isBlocked(command)
+        return sendOnce(command, false);
+    }
+
+    private String sendOnce(String command, boolean visualTask) {
+        boolean operaLaunch = opera && task.nativeCalls == 0
+                && ContentRouting.isOperaAppLaunchOnly(command);
+        if ((opera && !operaLaunch) || command.length() > 400 || CommandSafety.isBlocked(command)
                 || ContentRouting.isOperaRequest(command)
                 || command.matches(".*(验证码|支付|密码|登录|授权确认|购买|转账).*")
                 || CommandSafety.isUnrequestedVolumeChange(user, command)) {
@@ -545,7 +619,7 @@ final class TaskRunner {
         task.nativeCalls++;
         boolean delivered;
         try {
-            delivered = port.send(command);
+            delivered = visualTask ? port.sendForVisualTask(command) : port.send(command);
         } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
             throw stopped;
         } catch (RuntimeException uncertain) {
@@ -583,6 +657,10 @@ final class TaskRunner {
         if (!mode.offersVideoGoal() || task.confirmationOnly || task.reviewOnly) return false;
         return videoSkill.next(goal, port.currentFacts(goal), task.notebook).kind
                 == VideoSkill.Decision.Kind.TAP_NODE;
+    }
+
+    private static boolean isOperaFailure(String answer) {
+        return answer != null && answer.matches(".*(找不到|没有找到|无法|没能|不能|失败|暂不支持).*");
     }
 
     private String logicalTarget(ToolCall call,

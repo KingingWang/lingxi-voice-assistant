@@ -162,7 +162,7 @@ public final class ScreenAccessibilityService extends AccessibilityService {
             return null;
         }
         visited[0]++;
-        if (sameNode(current, target)) {
+        if (sameNode(current, target, visited, deadline)) {
             return AccessibilityNodeInfo.obtain(current);
         }
         int childCount = current.getChildCount();
@@ -185,37 +185,89 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private boolean sameNode(AccessibilityNodeInfo current, Node target) {
-        String text = current.getText() == null ? "" : current.getText().toString();
-        String description = current.getContentDescription() == null
-                ? "" : current.getContentDescription().toString();
-        if (!text.equals(target.getText()) || !description.equals(target.getDescription())
-                || current.isClickable() != target.isClickable()) {
+    private boolean sameNode(AccessibilityNodeInfo current, Node target,
+                             int[] visited, long deadline) {
+        if (current.isClickable() != target.isClickable()) {
             return false;
         }
         Rect bounds = new Rect();
         current.getBoundsInScreen(bounds);
-        return Math.abs(bounds.left - target.getLeft()) <= 24
+        boolean sameBounds = Math.abs(bounds.left - target.getLeft()) <= 24
                 && Math.abs(bounds.top - target.getTop()) <= 24
                 && Math.abs(bounds.right - target.getRight()) <= 24
                 && Math.abs(bounds.bottom - target.getBottom()) <= 24;
+        if (!sameBounds) return false;
+        String ownText = nodeText(current);
+        String ownDescription = nodeDescription(current);
+        if (ownText.equals(target.getText()) && ownDescription.equals(target.getDescription())) {
+            return true;
+        }
+        if (!NodeLabelAggregator.canExtend(ownText, target.getText())
+                || !NodeLabelAggregator.canExtend(ownDescription, target.getDescription())) {
+            return false;
+        }
+        NodeLabelAggregator labels = NodeLabelAggregator.fromOwn(ownText, ownDescription);
+        int childCount = current.getChildCount();
+        for (int i = 0; i < childCount && visited[0] < MAX_VISITED_NODES
+                && android.os.SystemClock.elapsedRealtime() < deadline; i++) {
+            AccessibilityNodeInfo child = current.getChild(i);
+            if (child == null) continue;
+            try {
+                collectDescendantLabels(child, 1, labels, visited, deadline);
+            } finally {
+                child.recycle();
+            }
+        }
+        return labels.text().equals(target.getText())
+                && labels.description().equals(target.getDescription());
     }
 
-    private void collect(AccessibilityNodeInfo node, Scan scan,
+    /** Read-only mirror of the label part of {@link #collect}, used before a node tap. */
+    private void collectDescendantLabels(AccessibilityNodeInfo node, int depth,
+                                         NodeLabelAggregator labels, int[] visited, long deadline) {
+        if (node == null || depth > MAX_DEPTH || visited[0] >= MAX_VISITED_NODES
+                || android.os.SystemClock.elapsedRealtime() >= deadline) {
+            return;
+        }
+        visited[0]++;
+        labels.add(nodeText(node), nodeDescription(node));
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount && visited[0] < MAX_VISITED_NODES
+                && android.os.SystemClock.elapsedRealtime() < deadline; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                collectDescendantLabels(child, depth + 1, labels, visited, deadline);
+            } finally {
+                child.recycle();
+            }
+        }
+    }
+
+    private static String nodeText(AccessibilityNodeInfo node) {
+        CharSequence value = node.getText();
+        return value == null ? "" : value.toString().trim();
+    }
+
+    private static String nodeDescription(AccessibilityNodeInfo node) {
+        CharSequence value = node.getContentDescription();
+        return value == null ? "" : value.toString().trim();
+    }
+
+    private NodeLabelAggregator collect(AccessibilityNodeInfo node, Scan scan,
                          int depth, int width, int height, int[] visited, long deadline) {
         if (node == null || scan.nodes.size() >= MAX_NODES || depth > MAX_DEPTH
                 || visited[0] >= MAX_VISITED_NODES
                 || android.os.SystemClock.elapsedRealtime() >= deadline) {
             scan.incomplete = true;
-            return;
+            return new NodeLabelAggregator();
         }
         visited[0]++;
         // Screenshots already carry static text. The node side channel is only for actions;
         // only clickable nodes are offered as targets, but every visited node's text is
         // checked once so non-clickable password/OTP labels and login/QR regions are caught.
-        String text = node.getText() == null ? "" : node.getText().toString().trim();
-        String description = node.getContentDescription() == null
-                ? "" : node.getContentDescription().toString().trim();
+        String text = nodeText(node);
+        String description = nodeDescription(node);
         if (node.isPassword() || ScreenSafety.isHardSensitive(text) || ScreenSafety.isHardSensitive(description)) {
             scan.staticSensitive = true;
         }
@@ -233,17 +285,23 @@ public final class ScreenAccessibilityService extends AccessibilityService {
                         || ScreenSafety.isSensitiveTarget(description))) {
             if (scan.sensitiveRegions.size() >= MAX_SENSITIVE_REGIONS) {
                 scan.staticSensitive = true;
-                return;
+                return new NodeLabelAggregator();
             }
             scan.sensitiveRegions.add(new int[]{
                     bounds.left, bounds.top, bounds.right, bounds.bottom});
         }
+        NodeLabelAggregator labels = NodeLabelAggregator.fromOwn(text, description);
+        int nodeIndex = -1;
+        boolean focused = node.isFocused();
+        boolean selected = node.isSelected();
+        boolean enabled = node.isEnabled();
+        boolean visible = node.isVisibleToUser();
         if (node.isClickable() && onScreen) {
-            scan.nodes.add(new Node(scan.nodes.size(), text, description,
-                    true, node.isFocused(), node.isSelected(),
-                    node.isEnabled(), node.isVisibleToUser(),
+            nodeIndex = scan.nodes.size();
+            scan.nodes.add(new Node(nodeIndex, text, description,
+                    true, focused, selected, enabled, visible,
                     bounds.left, bounds.top, bounds.right, bounds.bottom));
-            if (node.isFocused()) scan.focusNodeId = scan.nodes.size() - 1;
+            if (focused) scan.focusNodeId = nodeIndex;
         }
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount && scan.nodes.size() < MAX_NODES
@@ -255,11 +313,18 @@ public final class ScreenAccessibilityService extends AccessibilityService {
                 continue;
             }
             try {
-                collect(child, scan, depth + 1, width, height, visited, deadline);
+                labels.addAll(collect(child, scan, depth + 1, width, height, visited, deadline));
             } finally {
                 child.recycle();
             }
         }
+        if (nodeIndex >= 0) {
+            scan.nodes.set(nodeIndex, new Node(nodeIndex, labels.text(), labels.description(),
+                    text, description,
+                    true, focused, selected, enabled, visible,
+                    bounds.left, bounds.top, bounds.right, bounds.bottom));
+        }
+        return labels;
     }
 
     /** One traversal accumulates targets, sensitive regions and the static-text flag. */

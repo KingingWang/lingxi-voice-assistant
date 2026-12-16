@@ -20,7 +20,14 @@ public final class ContentRoutingTest {
 
     @Test public void openingOperaAppAloneCanStillUseSharjeckNavigation() {
         assertFalse(ContentRouting.isOperaRequest("打开戏曲多多"));
+        assertFalse(ContentRouting.isOperaRequest("请帮我打开戏曲多多"));
+        assertFalse(ContentRouting.isOperaRequest("麻烦启动一下戏曲多多吧"));
+        assertFalse(ContentRouting.isOperaRequest("我想进入戏曲多多"));
         assertTrue(ContentRouting.isOperaRequest("打开戏曲多多播放河南坠子"));
+        assertTrue(ContentRouting.isOperaRequest("请帮我打开戏曲多多播放河南坠子"));
+        assertTrue(ContentRouting.isOperaAppLaunchOnly("请帮我打开戏曲多多"));
+        assertFalse(ContentRouting.isOperaAppLaunchOnly("打开戏曲多多播放河南坠子"));
+        assertFalse(ContentRouting.isOperaAppLaunchOnly("播放河南坠子"));
     }
 
     @Test public void operaKnowledgeQuestionsDoNotForceTheVisualFlow() {

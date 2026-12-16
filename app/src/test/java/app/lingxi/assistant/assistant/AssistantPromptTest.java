@@ -121,12 +121,15 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("我想看电视剧片名"));
     }
 
-    @Test public void operaContentNeverUsesSharjeck() {
+    @Test public void operaUsesSharjeckOnlyForObservedAppLaunch() {
         String prompt = PromptTestFiles.systemPrompt();
         assertTrue(prompt.contains("媒体内容里，夏杰只处理音乐和视频，不处理戏曲"));
         assertTrue(prompt.contains("天气只查询当前定位"));
-        assertTrue(prompt.contains("禁止调用 `sharjeck_execute` 搜索或播放"));
-        assertTrue(prompt.contains("不要只打开应用首页就结束"));
+        assertTrue(prompt.contains("本地内环也已经根据新画面完成分类和视频两次点击"));
+        assertTrue(prompt.contains("禁止把戏曲名、搜索、选集或播放指令发给夏杰"));
+        assertTrue(prompt.contains("本轮不会提供任何工具"));
+        assertTrue(prompt.contains("不得重复点击分类、视频或全屏"));
+        assertTrue(prompt.contains("最新画面无法确认时如实说明"));
     }
 
     @Test public void directInformationToolsReturnTextWithoutProcessTalk() {

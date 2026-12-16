@@ -93,4 +93,44 @@ public final class ChatClientCancelTest {
             }
         }
     }
+
+    @Test
+    public void cancellationBetweenConnectAndResponseSkipsTheReadTimeout() throws Exception {
+        CountDownLatch releaseServer = new CountDownLatch(1);
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            response.beginStream(200, "text/event-stream");
+            response.writeChunk("data: {\"choices\":[{\"delta\":{\"content\":\"段\"}}]}\n\n");
+            try {
+                releaseServer.await(8, TimeUnit.SECONDS);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+            }
+        })) {
+            CancelToken token = new CancelToken();
+            ChatClient.RequestSource source = new ChatClient.RequestSource() {
+                @Override public ChatClient.Request prepare() {
+                    return new ChatClient.Request(Collections.emptyList(), Collections.emptyList());
+                }
+
+                @Override public void release() {
+                    // Deterministically cancel after connect/output but before getResponseCode().
+                    token.cancel();
+                }
+            };
+            long startedAt = System.nanoTime();
+            Throwable failure = null;
+            try {
+                new ChatClient(server.baseUrl(), "").stream(source, "ds-v4f", token, 5_000L);
+            } catch (Throwable error) {
+                failure = error;
+            } finally {
+                releaseServer.countDown();
+            }
+            long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+            assertTrue("expected CancelledException but got " + failure,
+                    failure instanceof CancelToken.CancelledException);
+            assertTrue("cancellation should not wait for the read timeout, took " + elapsedMs,
+                    elapsedMs < 1_000L);
+        }
+    }
 }

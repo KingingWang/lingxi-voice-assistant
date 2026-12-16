@@ -36,6 +36,19 @@ public class FrameSlotTest {
         assertEquals(2, slot.take(100).intValue());
     }
 
+    @Test public void explicitInvalidationCannotReuseACompletedPrefetchedFrame() {
+        AtomicInteger captures = new AtomicInteger();
+        AtomicInteger clears = new AtomicInteger();
+        FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true,
+                captures::incrementAndGet, () -> true, clears::incrementAndGet);
+        slot.start();
+        slot.invalidate();
+
+        assertEquals(2, slot.take(100).intValue());
+        assertEquals(2, captures.get());
+        assertEquals(3, clears.get());
+    }
+
     @Test public void failedPreviewRetriesOnceWhenTextArrives() {
         AtomicInteger captures = new AtomicInteger();
         FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true, () -> {

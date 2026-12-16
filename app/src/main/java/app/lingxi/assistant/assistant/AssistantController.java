@@ -306,9 +306,19 @@ public final class AssistantController {
         }
 
         @Override public boolean send(String command) {
+            return send(command, true);
+        }
+
+        @Override public boolean sendForVisualTask(String command) {
+            return send(command, false);
+        }
+
+        private boolean send(String command, boolean discardUnobservedPreview) {
             synchronized (AssistantController.this) {
                 task.check();
-                if (client == null) closeScreen(); // Local fast path: discard the ASR preview now.
+                if (client == null && discardUnobservedPreview) {
+                    closeScreen(); // Local fast path: discard the ASR preview now.
+                }
                 boolean delivered = nativeClient.execute(command);
                 if (delivered) {
                     feedback.emit(task.generation, FeedbackEvent.Type.NATIVE_SENT,
@@ -375,7 +385,11 @@ public final class AssistantController {
                     + "; frameWaitMs=" + frameWaitMs
                     + "; promptTokens=" + response.getPromptTokens()
                     + "; cacheHit=" + response.getPromptCacheHitTokens()
-                    + "; cacheMiss=" + response.getPromptCacheMissTokens());
+                    + "; cacheMiss=" + response.getPromptCacheMissTokens()
+                    + "; toolCalls=" + response.getToolCalls().size()
+                    + "; finish=" + response.getFinishReason()
+                    + "; contentChars=" + (response.getContent() == null
+                    ? 0 : response.getContent().length()));
             return response;
         }
 
@@ -404,7 +418,7 @@ public final class AssistantController {
 
         @Override public void releaseFrame(boolean retainBinding) {
             if (retainBinding) screen.releaseImage();
-            else screen.clearObservation();
+            else frames.invalidate();
         }
 
         @Override public void awaitChange(long limitMs) {
@@ -416,6 +430,11 @@ public final class AssistantController {
             return screen.currentFacts();
         }
 
+        @Override public app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
+            task.check();
+            return screen.probeFacts();
+        }
+
         @Override public app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
             task.check();
             if (!settings.mayShareScreen(task.settings) || task.remaining() < 1800L) {
@@ -425,7 +444,10 @@ public final class AssistantController {
                 frames.take(Math.min(7000L, task.remaining() - 1500L));
                 return screen.currentFacts();
             } finally {
-                screen.clearObservation();
+                // The deterministic inner loop may immediately tap a node from this exact
+                // capture. Drop only the pixels; guarded actions still re-check the live
+                // package/window and re-resolve the node before dispatch.
+                screen.releaseImage();
             }
         }
 
@@ -511,6 +533,10 @@ public final class AssistantController {
 
         @Override public void progress(FeedbackEvent.Type type, String payload) {
             feedback.emit(task.generation, type, payload);
+        }
+
+        @Override public void trace(String message) {
+            Log.i(TAG, message);
         }
 
         private double number(ToolCall call, String name) {

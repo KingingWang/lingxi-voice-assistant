@@ -40,6 +40,10 @@ public final class ScreenController {
     private static final long MAX_SETTLE_MS = 600L;
     /** Feedback must be confirmed hidden before the first target-window read. */
     private static final long CAPTURE_ISOLATION_TIMEOUT_MS = 150L;
+    /** The vendor ASR overlay is transient; never publish it as the captured target. */
+    private static final String SHARJECK_PACKAGE = "com.peasun.aispeech";
+    private static final long ASR_OVERLAY_WAIT_POLL_MS = 50L;
+    private static final long ASR_OVERLAY_WAIT_MAX_MS = 1_200L;
     /** Kept free on every capture so the model call still has time budget afterwards. */
     private static final long MODEL_RESERVE_MS = 1_500L;
     private static final long MIN_SCREENSHOT_TIMEOUT_MS = 1_000L;
@@ -127,6 +131,16 @@ public final class ScreenController {
 
     private static final CaptureLease NO_ISOLATION = () -> { };
     private static volatile CaptureGate globalCaptureGate;
+    /** Optional failure diagnostics; production logs stages only, JVM tests leave it unset. */
+    private static volatile DiagnosticSink diagnosticSink;
+
+    public interface DiagnosticSink {
+        void stopped(String stage, String exceptionType, long elapsedMs);
+    }
+
+    public static void installDiagnosticSink(DiagnosticSink sink) {
+        diagnosticSink = sink;
+    }
 
     /** Installs the one process-wide feedback isolation gate; {@code null} restores no-op. */
     public static void installCaptureGate(CaptureGate gate) {
@@ -295,18 +309,30 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
-        CaptureLease isolation = acquireIsolation();
+        long observationStarted = clock.now();
+        String stage = "isolation";
+        CaptureLease isolation;
         try {
+            isolation = acquireIsolation();
+        } catch (RuntimeException stopped) {
+            reportObservationStopped(stage, stopped, observationStarted);
+            throw stopped;
+        }
+        try {
+            stage = "package";
+            awaitSharjeckRecognizerRelease();
             // Fresh identity gate after isolation: unknown window or sensitive package
             // fails closed before a capture is even queued.
             String capturedPackage = window.packageName();
             if (capturedPackage == null) {
                 throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
             }
+            stage = "window";
             int capturedWindow = window.windowId();
             ScreenSafety.checkPackageName(capturedPackage);
             // One fresh safety scan before the capture starts; the same index is reused for
             // the observation so a capture never serializes behind a second traversal.
+            stage = "nodes";
             NodeIndex nodes = window.nodes(displayWidth, displayHeight);
             if (nodes == null) {
                 throw new IllegalStateException("节点读取不可用，已停止截图");
@@ -317,13 +343,16 @@ public final class ScreenController {
             }
             long sequence = window.changeSequence();
             long started = clock.now();
+            stage = "permission";
             checkPermission();
+            stage = "capture";
             String image = encodeForModel(shell.runScreenshot(screenshotTimeoutMs()));
             if (token != null) {
                 token.check();
             }
             // Pre-send binding re-check: package AND window id must still match the frame that
             // was scanned and captured; anything else is dropped instead of reaching the model.
+            stage = "binding";
             if (!isSameWindow(capturedPackage, capturedWindow)) {
                 discardFrameCache();
                 throw new IllegalStateException("截图期间窗口已切换，本次画面已丢弃，不会发送");
@@ -333,15 +362,51 @@ public final class ScreenController {
             publishObservation(observation, clock.now(), sequence);
             Log.i(TAG, "observation timing: capture+encode=" + (clock.now() - started)
                     + "ms actionableNodes=" + nodes.getNodes().size()
-                    + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial"));
+                    + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial")
+                    + " totalMs=" + (clock.now() - observationStarted));
             return observation;
         } catch (ScreenSafety.ScreenSafetyException blocked) {
             sensitiveWindow.run();
             throw blocked;
+        } catch (RuntimeException stopped) {
+            // Stage names and exception types only: never log package/window content, node
+            // text, screenshots, user speech or model payloads.
+            reportObservationStopped(stage, stopped, observationStarted);
+            throw stopped;
         } finally {
             // The screenshot stream is fully drained before this point, so feedback may be
             // restored without extending isolation into the later HTTP request.
             isolation.close();
+        }
+    }
+
+    private void reportObservationStopped(String stage, RuntimeException stopped, long started) {
+        DiagnosticSink sink = diagnosticSink;
+        if (sink != null) {
+            sink.stopped(stage, stopped.getClass().getSimpleName(), clock.now() - started);
+        }
+    }
+
+    /**
+     * The stock recognizer briefly owns a full-screen PHONE window. It contains no target
+     * content and closes at the end of ASR, so wait for the underlying application instead of
+     * capturing the recognizer or failing the first model frame. The wait is bounded by the
+     * same remaining-task budget and never marks this package as safe for capture or actions.
+     */
+    private void awaitSharjeckRecognizerRelease() {
+        long deadline = clock.now() + ASR_OVERLAY_WAIT_MAX_MS;
+        while (SHARJECK_PACKAGE.equals(window.packageName())) {
+            checkPermission();
+            if (token != null) token.check();
+            if (clock.now() >= deadline || remainingMs != null && remainingMs.getAsLong() <= 0) {
+                throw new IllegalStateException("语音识别窗口尚未退出，本次不采集画面");
+            }
+            try {
+                Thread.sleep(ASR_OVERLAY_WAIT_POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancelToken.CancelledException();
+            }
         }
     }
 
@@ -403,6 +468,37 @@ public final class ScreenController {
         if (frame == null) return null;
         return ScreenFacts.from(frame.nodes, frame.packageName, frame.windowId,
                 frame.width, frame.height);
+    }
+
+    /**
+     * Read-only local probe for a known inner-loop target. It scans and safety-checks the
+     * current window without capturing pixels or publishing a reusable observation. A later
+     * model frame and every action still go through the normal bound-screenshot path.
+     */
+    public ScreenFacts probeFacts() {
+        if (token != null) token.check();
+        CaptureLease isolation = acquireIsolation();
+        try {
+            String packageName = window.packageName();
+            if (packageName == null) {
+                throw new IllegalStateException("无障碍未开启，已停止本地页面探测");
+            }
+            int windowId = window.windowId();
+            ScreenSafety.checkPackageName(packageName);
+            NodeIndex nodes = window.nodes(displayWidth, displayHeight);
+            if (nodes == null) throw new IllegalStateException("节点读取不可用，已停止本地页面探测");
+            assertIndexSafe(nodes);
+            checkPermission();
+            if (!isSameWindow(packageName, windowId)) {
+                throw new IllegalStateException("本地探测期间窗口已切换");
+            }
+            return ScreenFacts.from(nodes, packageName, windowId, displayWidth, displayHeight);
+        } catch (ScreenSafety.ScreenSafetyException blocked) {
+            sensitiveWindow.run();
+            throw blocked;
+        } finally {
+            isolation.close();
+        }
     }
 
     /**

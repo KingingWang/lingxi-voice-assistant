@@ -84,6 +84,9 @@ public final class FeedbackRuntime {
             }
             return COORDINATOR.acquire(timeoutMs)::close;
         });
+        ScreenController.installDiagnosticSink((stage, exceptionType, elapsedMs) ->
+                android.util.Log.i("LingxiScreen", "observation stopped: stage=" + stage
+                        + " type=" + exceptionType + " elapsedMs=" + elapsedMs));
         ScreenAccessibilityService connected = ScreenAccessibilityService.get();
         if (connected != null) {
             host = connected;

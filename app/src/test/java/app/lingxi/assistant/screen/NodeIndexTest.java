@@ -60,6 +60,17 @@ public class NodeIndexTest {
         assertTrue(hint.contains("不要重复点第01集"));
     }
 
+    @Test public void descendantLabelsDoNotHideAnOtherwiseBlankPreview() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(new Node(0, "快速搜索", "", true, 825, 435, 1005, 495));
+        nodes.add(new Node(1, "西游记 第01集", "", "", "",
+                true, false, false, true, true, 75, 15, 795, 495));
+        String hint = new NodeIndex(nodes).videoActionHint(1_920, 1_200);
+        assertTrue(hint.contains("节点 1"));
+        assertEquals("西游记 第01集", nodes.get(1).getText());
+        assertEquals("", nodes.get(1).getOwnText());
+    }
+
     @Test public void identifiesPreviewWhileDetailIsStillLoading() {
         List<Node> nodes = new ArrayList<>();
         nodes.add(new Node(3, "", "", true, 75, 15, 795, 495));

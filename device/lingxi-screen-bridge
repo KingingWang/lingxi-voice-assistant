@@ -83,7 +83,10 @@ capture_stream() {
         # not a single screenshot byte can be written to a regular file.
         [ -p /proc/self/fd/9 ] || exit 65
         [ ! -f "$BRIDGE_DIR/$1.cancel" ] || exit 70
-        exec screencap -p >&9
+        # This firmware advertises display 0 as the default but hangs without -d 0.
+        # Streaming JPEG avoids the device's much slower PNG encoder. The app still decodes,
+        # scales and re-encodes in memory; no path or model-controlled argument is added.
+        exec screencap -j -d 0 >&9
     ) 2>/dev/null &
     writer=$!
     polls=0

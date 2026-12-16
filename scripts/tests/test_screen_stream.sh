@@ -63,7 +63,9 @@ cp "$(command -v dd)" "$WORK/bin/writer-dd"
 # When $WORK/failmode exists, the producer writes all bytes and then exits nonzero.
 cat > "$WORK/bin/screencap" <<EOF
 #!/bin/sh
-[ "\$1" = "-p" ] || exit 64
+# The target firmware hangs without an explicit primary display, and its PNG encoder is much
+# slower than JPEG. Lock the streaming format and display; this is not a file-path option.
+[ "\$#" -eq 3 ] && [ "\$1" = "-j" ] && [ "\$2" = "-d" ] && [ "\$3" = "0" ] || exit 64
 d=\$(dirname "\$0")
 if [ -f "\$d/../failmode" ]; then
     "\$d/writer-dd" if=/dev/zero bs=$STREAM_BYTES count=1 2>/dev/null

@@ -13,6 +13,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -113,6 +114,70 @@ public final class ScreenControllerFrameTest {
         assertTrue(controller.canReuseObservation());
     }
 
+    @Test public void captureWaitsForTheTransientSharjeckRecognizerToLeave() {
+        FakeClock clock = new FakeClock();
+        FakeWindow window = new FakeWindow();
+        window.pkg = "com.peasun.aispeech";
+        List<String> reads = Collections.synchronizedList(new ArrayList<>());
+        List<String> isolationEvents = Collections.synchronizedList(new ArrayList<>());
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), clock, new ScreenController.WindowSource() {
+                    @Override public String packageName() {
+                        reads.add("package");
+                        return window.pkg;
+                    }
+
+                    @Override public int windowId() {
+                        return window.windowId;
+                    }
+
+                    @Override public long changeSequence() {
+                        return window.sequence;
+                    }
+
+                    @Override public NodeIndex nodes(int width, int height) {
+                        return window.index;
+                    }
+
+                    @Override public int[] liveCenter(NodeIndex index, int id) {
+                        return window.center;
+                    }
+                }, timeout -> {
+                    isolationEvents.add("isolate");
+                    return () -> isolationEvents.add("restore");
+                });
+        controller.beginTask(new CancelToken());
+
+        Thread changer = new Thread(() -> {
+            try {
+                Thread.sleep(120L);
+                window.pkg = SAFE_PACKAGE;
+                window.sequence++;
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        changer.start();
+
+        try {
+            ScreenController.Observation observation = controller.observe();
+            assertEquals(7, observation.getWindowId());
+            assertEquals(SAFE_PACKAGE, observation.getPackageName());
+            fail("the missing bridge must still stop before a real capture");
+        } catch (IllegalStateException expected) {
+            // The recognizer wait is over; the unchanged bridge failure is irrelevant here.
+        }
+        try {
+            changer.join(2_000L);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            fail("interrupted");
+        }
+        assertTrue(reads.size() >= 2);
+        assertEquals("package", reads.get(0));
+        assertEquals("[isolate, restore]", isolationEvents.toString());
+    }
+
     @Test public void releaseImageKeepsBindingButDropsPixelsAndReuse() {
         FakeClock clock = new FakeClock();
         FakeWindow window = new FakeWindow();
@@ -132,6 +197,21 @@ public final class ScreenControllerFrameTest {
                 released.containsKey("image"));
         assertTrue("nodes stay for verification", released.containsKey("nodes"));
         assertTrue("action_hint stays in the schema", released.containsKey("action_hint"));
+    }
+
+    @Test public void localProbeReadsSafeFactsWithoutCapturingOrPublishingAnImage() {
+        FakeClock clock = new FakeClock();
+        FakeWindow window = new FakeWindow();
+        window.index = new NodeIndex(Collections.singletonList(
+                new NodeIndex.Node(0, "河南坠子", "", true, 10, 10, 40, 40)));
+        ScreenController controller = controller(clock, window);
+
+        ScreenFacts facts = controller.probeFacts();
+
+        assertEquals("河南坠子", facts.candidates().get(0).text());
+        assertEquals(SAFE_PACKAGE, facts.packageName());
+        assertEquals(null, controller.currentFacts());
+        assertFalse(controller.canReuseObservation());
     }
 
     @Test public void clearObservationDropsBindingNodesAndReuse() {
@@ -211,6 +291,45 @@ public final class ScreenControllerFrameTest {
         try {
             controller.tapNode("3");
             fail("node taps require the latest automatic frame");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("绑定失效"));
+        }
+    }
+
+    @Test public void releasedCaptureKeepsOneBoundActionButWindowChangeStillStopsIt()
+            throws Exception {
+        File directory = temporaryFolder.newFolder("opera-bridge");
+        FakeClock clock = new FakeClock();
+        FakeWindow window = new FakeWindow();
+        NodeIndex index = new NodeIndex(Collections.singletonList(
+                new NodeIndex.Node(3, "36:24 河南坠子", "", true,
+                        10, 30, 90, 80)));
+        window.index = index;
+        window.center = new int[]{50, 55};
+        ScreenController controller = controller(clock, window, directory);
+        controller.publishObservation(new ScreenController.Observation(index, 100, 100,
+                "data:image/jpeg;base64,AAAA", true, SAFE_PACKAGE, 7, true),
+                clock.now(), window.sequence);
+
+        controller.releaseImage();
+        assertFalse("the local action binding must not retain screenshot pixels",
+                controller.canReuseObservation());
+        AtomicReference<Throwable> daemonFailure = new AtomicReference<>();
+        Thread daemon = daemonWritingDone(directory, daemonFailure);
+        daemon.start();
+        assertEquals("已按键 enter", controller.key("enter"));
+        daemon.join(2_000L);
+        if (daemonFailure.get() != null) throw new AssertionError(daemonFailure.get());
+
+        ScreenController changed = controller(clock, window);
+        changed.publishObservation(new ScreenController.Observation(index, 100, 100,
+                "data:image/jpeg;base64,AAAA", true, SAFE_PACKAGE, 7, true),
+                clock.now(), window.sequence);
+        changed.releaseImage();
+        window.windowId = 8;
+        try {
+            changed.key("enter");
+            fail("a changed window must still invalidate a released local-action binding");
         } catch (IllegalStateException expected) {
             assertTrue(expected.getMessage().contains("绑定失效"));
         }

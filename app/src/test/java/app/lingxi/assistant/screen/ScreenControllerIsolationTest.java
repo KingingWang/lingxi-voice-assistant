@@ -128,7 +128,7 @@ public final class ScreenControllerIsolationTest {
                 () -> events.add("dismiss"));
 
         assertThrows(ScreenSafety.ScreenSafetyException.class, controller::observe);
-        assertEquals("[isolate, package, window, dismiss, restore]", events.toString());
+        assertEquals("[isolate, package, package, window, dismiss, restore]", events.toString());
         assertEquals(1, gate.releases);
     }
 

@@ -17,6 +17,9 @@ import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.llm.ToolSpec;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.net.TinyHttpServer;
+import app.lingxi.assistant.screen.NodeIndex;
+import app.lingxi.assistant.screen.ScreenFacts;
+import app.lingxi.assistant.screen.ScreenSafety;
 import app.lingxi.assistant.util.Json;
 
 import static org.junit.Assert.*;
@@ -25,17 +28,23 @@ public class TaskRunnerTest {
     private static class Device implements TaskRunner.Port {
         final TaskSession task;
         final List<String> sent = new ArrayList<>();
+        final List<String> visualSent = new ArrayList<>();
         final List<String> bodies = new ArrayList<>();
         final List<List<String>> offered = new ArrayList<>();
         final List<String> events = new ArrayList<>();
         int screens, actions, saves, requests, discovery;
+        int probes;
         int weatherCalls, newsCalls;
         IOException weatherError, newsError;
         int failFrame, revokeFrame;
+        int blockedProbes;
         ChatResponse response, followUp;
+        final List<ChatResponse> sequence = new ArrayList<>();
         boolean repeat, late;
         long now;
         List<Map<String, Object>> lastMessages;
+        final List<ScreenFacts> factFrames = new ArrayList<>();
+        final List<ScreenFacts> probeFrames = new ArrayList<>();
 
         Device(boolean configured) {
             this(configured, configured);
@@ -57,6 +66,10 @@ public class TaskRunnerTest {
         }
 
         @Override public boolean send(String command) { sent.add(command); return true; }
+        @Override public boolean sendForVisualTask(String command) {
+            visualSent.add(command);
+            return send(command);
+        }
         @Override public boolean remember(String text) { saves++; return true; }
         @Override public void extend() { task.budget.extendForVideo(); }
         @Override public void awaitChange(long ms) { events.add("wait" + ms); now += ms; }
@@ -84,7 +97,12 @@ public class TaskRunnerTest {
         }
         @Override public Map<String, Object> observe() {
             events.add("frame" + ++screens);
-            if (screens == failFrame) throw new IllegalStateException();
+            if (screens == failFrame) {
+                // A real cold-start binding failure can itself take longer than the
+                // subsequent bounded retry window; it must not suppress the first retry.
+                now += 2_000L;
+                throw new IllegalStateException();
+            }
             return Json.obj("image", "frame-" + screens, "nodes", Collections.singletonList("node-" + screens),
                     "coverage", "complete", "action_hint", "hint-" + screens);
         }
@@ -95,6 +113,33 @@ public class TaskRunnerTest {
             events.add(retainBinding ? "releaseImage" : "clear");
         }
         @Override public String act(ToolCall call) { events.add("act"); actions++; return "已点击"; }
+        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
+            if (factFrames.isEmpty()) return null;
+            return factFrames.get(Math.min(screens - 1, factFrames.size() - 1));
+        }
+        @Override public app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
+            if (blockedProbes > 0) {
+                blockedProbes--;
+                throw new ScreenSafety.ScreenSafetyException("blocked");
+            }
+            List<ScreenFacts> frames = probeFrames.isEmpty() ? factFrames : probeFrames;
+            if (frames.isEmpty()) return null;
+            if (!probeFrames.isEmpty()) {
+                return frames.get(Math.min(probes++, frames.size() - 1));
+            }
+            return frames.get(Math.min(screens, frames.size() - 1));
+        }
+        @Override public app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
+            screens++;
+            return factFrames.isEmpty() ? null
+                    : factFrames.get(Math.min(screens - 1, factFrames.size() - 1));
+        }
+        @Override public int usedActions() { return actions; }
+        @Override public long remainingMs() { return 30_000L - actions * 500L; }
+        @Override public long markBeforeAction() { return actions; }
+        @Override public void awaitOutcome(long beforeSequence, long limitMs, boolean searchProbe) {
+            awaitChange(limitMs);
+        }
         @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
             requests++;
             try {
@@ -106,6 +151,7 @@ public class TaskRunnerTest {
                 source.release();
             }
             if (late) task.token.cancel();
+            if (requests <= sequence.size()) return sequence.get(requests - 1);
             if (requests > 1 && followUp != null) return followUp;
             if (response == null || (!repeat && requests > 1)) throw new IOException("network");
             return response;
@@ -229,6 +275,152 @@ public class TaskRunnerTest {
         assertTrue(rejected.sent.isEmpty());
     }
 
+    @Test public void politeOperaAppLaunchKeepsNativeToolWhenCaptureFails() {
+        Device device = new Device(true);
+        device.failFrame = 1;
+        device.response = call("sharjeck_execute", "text", "打开戏曲多多");
+        assertEquals("", device.run("请帮我打开戏曲多多"));
+        assertTrue(device.offered.get(0).contains("sharjeck_execute"));
+        assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
+
+        Device unconfigured = new Device(false);
+        assertEquals("", unconfigured.run("请帮我打开戏曲多多"));
+        assertEquals(Collections.singletonList("请帮我打开戏曲多多"), unconfigured.sent);
+    }
+
+    @Test public void operaLaunchIsObservedThenCategoryAndVideoUseScreenTools() {
+        Device device = new Device(true);
+        device.factFrames.add(operaHome());
+        device.factFrames.add(operaVideos());
+        device.factFrames.add(operaPlaying());
+        device.sequence.add(new ChatResponse("已经开始播放河南坠子。",
+                Collections.emptyList(), "stop"));
+
+        assertEquals("已经开始播放河南坠子。", device.run("我想听河南坠子"));
+        assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
+        assertEquals(Collections.singletonList("打开戏曲多多"), device.visualSent);
+        assertEquals(2, device.actions);
+        assertEquals(1, device.requests);
+        assertTrue(device.events.contains("wait3000"));
+        assertTrue(device.events.contains("wait1800"));
+        assertTrue(device.offered.get(0).isEmpty());
+        assertTrue(device.bodies.get(0).contains("frame-3"));
+    }
+
+    @Test public void operaNeverDelegatesSearchOrPlaybackToSharjeck() {
+        Device device = new Device(true);
+        device.factFrames.add(operaHome());
+        device.factFrames.add(operaVideos());
+        device.factFrames.add(operaPlaying());
+        device.sequence.add(call("sharjeck_execute", "text", "播放河南坠子",
+                "observe_after", true));
+
+        String reply = device.run("我想听河南坠子");
+        assertTrue(reply, reply.contains("没能确认"));
+        assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
+        assertEquals(2, device.actions);
+        assertEquals(1, device.requests);
+        assertTrue(device.offered.get(0).isEmpty());
+        assertFalse(device.task.completed);
+    }
+
+    @Test public void operaRetriesTransientColdStartCaptureFailure() {
+        Device device = new Device(true);
+        device.failFrame = 1;
+        device.factFrames.add(operaHome());
+        device.factFrames.add(operaHome());
+        device.factFrames.add(operaVideos());
+        device.factFrames.add(operaPlaying());
+        device.sequence.add(new ChatResponse("已经开始播放河南坠子。",
+                Collections.emptyList(), "stop"));
+
+        assertEquals("已经开始播放河南坠子。", device.run("我想听河南坠子"));
+        assertEquals(2, device.actions);
+        assertEquals(1, device.requests);
+        assertTrue(device.events.contains("wait250"));
+    }
+
+    @Test public void operaWaitsForTransientSensitiveStartupWithoutCapturingIt() {
+        Device device = new Device(true);
+        device.blockedProbes = 1;
+        device.factFrames.add(operaHome());
+        device.factFrames.add(operaVideos());
+        device.factFrames.add(operaPlaying());
+        device.sequence.add(new ChatResponse("已经开始播放河南坠子。",
+                Collections.emptyList(), "stop"));
+
+        assertEquals("已经开始播放河南坠子。", device.run("我想听河南坠子"));
+        assertEquals(2, device.actions);
+        assertEquals(3, device.screens);
+        assertTrue(device.events.indexOf("wait250") < device.events.indexOf("frame1"));
+    }
+
+    @Test public void operaCannotClaimPlaybackAfterOnlyLaunchOrCategorySelection() {
+        Device launchOnly = new Device(true);
+        launchOnly.sequence.add(new ChatResponse("已经播放河南坠子。",
+                Collections.emptyList(), "stop"));
+        String reply = launchOnly.run("我想听河南坠子");
+        assertTrue(reply.contains("没能完成") || reply.contains("还没")
+                || reply.contains("请再试一次") || reply.contains("请稍后"));
+        assertEquals(0, launchOnly.actions);
+        assertFalse(launchOnly.task.completed);
+
+        Device categoryOnly = new Device(true);
+        categoryOnly.factFrames.add(operaHome());
+        String categoryReply = categoryOnly.run("我想听河南坠子");
+        assertTrue(categoryReply.contains("没能确认") || categoryReply.contains("请再试一次"));
+        assertEquals(1, categoryOnly.actions);
+        assertFalse(categoryOnly.task.completed);
+    }
+
+    @Test public void unsupportedOperaCategoryStopsBeforeLaunchAndNeverClaimsTwoActions() {
+        for (String request : new String[]{"我想听昆曲", "我想听戏曲"}) {
+            Device device = new Device(true);
+            device.sequence.add(new ChatResponse("已经开始播放。",
+                    Collections.emptyList(), "stop"));
+
+            String reply = device.run(request);
+
+            assertTrue(reply.contains("还没有适配"));
+            assertTrue(device.sent.isEmpty());
+            assertEquals(0, device.actions);
+            assertEquals(0, device.requests);
+            assertFalse(device.task.completed);
+        }
+    }
+
+    private static ScreenFacts operaHome() {
+        return operaPage(false);
+    }
+
+    private static ScreenFacts operaVideos() {
+        return operaPage(true);
+    }
+
+    private static ScreenFacts operaPlaying() {
+        List<NodeIndex.Node> nodes = new ArrayList<>();
+        nodes.add(new NodeIndex.Node(0, "退出全屏", "", true,
+                60, 40, 260, 140));
+        return ScreenFacts.from(new NodeIndex(nodes, true, false, new ArrayList<int[]>(),
+                -1, false, false, true), OperaSkill.PACKAGE, 9, 1920, 1200);
+    }
+
+    private static ScreenFacts operaPage(boolean selected) {
+        List<NodeIndex.Node> nodes = new ArrayList<>();
+        nodes.add(new NodeIndex.Node(0, "热门", "", true, 60, 121, 194, 196));
+        nodes.add(new NodeIndex.Node(1, "河南坠子", "", true, selected, selected,
+                1770, 121, 1875, 196));
+        nodes.add(new NodeIndex.Node(2, "47:13", "", true, 60, 219, 510, 557));
+        nodes.add(new NodeIndex.Node(3, selected ? "河南坠子经典选段" : "黄梅戏花腔联唱",
+                "", true, 510, 219, 960, 557));
+        if (selected) {
+            nodes.set(2, new NodeIndex.Node(2, "47:13 河南坠子经典选段", "", true,
+                    60, 219, 510, 557));
+        }
+        return ScreenFacts.from(new NodeIndex(nodes, true, false, new ArrayList<int[]>()),
+                OperaSkill.PACKAGE, 7, 1920, 1200);
+    }
+
     @Test public void fallbackCannotStoreAnImageOrStaleScreenNode() {
         Device device = new Device(true);
         device.response = call("screen_tap", "node_id", "1");
@@ -293,7 +485,7 @@ public class TaskRunnerTest {
 
     @Test public void fallbackOnlySendsExplicitNativeCommandsBeforeAnyAction() {
         for (boolean configured : new boolean[]{true, false}) {
-            for (String text : new String[]{"我想听豫剧", "豫剧起源于哪里", "记住我喜欢蓝色",
+            for (String text : new String[]{"豫剧起源于哪里", "记住我喜欢蓝色",
                     "电视无法上网怎么办", "不要暂停", "不要关蓝牙，然后恢复出厂设置"}) {
                 Device device = new Device(configured);
                 device.run(text);
@@ -304,6 +496,10 @@ public class TaskRunnerTest {
             Device nativeOnly = new Device(configured);
             nativeOnly.run("打开日历");
             assertEquals(Collections.singletonList("打开日历"), nativeOnly.sent);
+            Device opera = new Device(configured);
+            opera.run("我想听豫剧");
+            assertEquals(configured ? Collections.singletonList("打开戏曲多多")
+                    : Collections.emptyList(), opera.sent);
         }
     }
 

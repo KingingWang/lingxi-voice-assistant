@@ -21,8 +21,8 @@ import app.lingxi.assistant.llm.CancelToken;
  * parses and allow-lists every command and every numeric argument. The shared directory is
  * root:appUid 0770, so other applications cannot submit requests.
  *
- * <p>Screenshots never touch the disk. The daemon runs {@code screencap} and streams the raw
- * PNG bytes through a per-request FIFO under {@link #STREAM_DIRECTORY}; this bridge drains
+ * <p>Screenshots never touch the disk. The daemon runs {@code screencap} and streams the encoded
+ * bytes through a per-request FIFO under {@link #STREAM_DIRECTORY}; this bridge drains
  * that FIFO into memory with a hard {@link #MAX_SCREENSHOT_BYTES} cap and a monotonic
  * deadline, interleaving the drain with the done-marker poll so a full 64 KiB pipe can never
  * deadlock the exchange.

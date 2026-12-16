@@ -158,13 +158,19 @@ public final class ChatClient {
             } finally {
                 source.release();
             }
+            // disconnect() can race the transition from a connected request to its response
+            // stream on some Android/JDK HTTP stacks. Observe cancellation before every new
+            // blocking stage so a new wake never inherits the old request's read timeout.
+            if (token != null) token.check();
             int status = connection.getResponseCode();
+            if (token != null) token.check();
             if (status != 200) {
                 // Some providers echo prompts, credentials or image data in error bodies.
                 throw new HttpStatusException(status, attempt);
             }
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     connection.getInputStream(), StandardCharsets.UTF_8))) {
+                if (token != null) token.check();
                 return readStream(reader, token);
             }
         } catch (IOException | RuntimeException e) {

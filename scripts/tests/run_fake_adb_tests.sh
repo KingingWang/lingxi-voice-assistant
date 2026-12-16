@@ -209,7 +209,9 @@ t_migration_happy() {
       || { note 'GID not written into bridge'; ok=0; }
     grep -q 'capture stream' "$DEV/vendor/bin/lingxi-screen-bridge" \
       || { note 'stream protocol missing from installed bridge'; ok=0; }
-    ! grep -q 'screencap -j' "$DEV/vendor/bin/lingxi-screen-bridge" \
+    grep -q 'exec screencap -j -d 0' "$DEV/vendor/bin/lingxi-screen-bridge" \
+      || { note 'explicit primary display or streaming JPEG missing'; ok=0; }
+    ! grep -q 'screencap -j .*screen_' "$DEV/vendor/bin/lingxi-screen-bridge" \
       || { note 'legacy image-file protocol installed'; ok=0; }
   fi
   grep -Fxq "$NEW_PACKAGE" "$DEV/vendor/etc/tvbox-background-whitelist.conf" \

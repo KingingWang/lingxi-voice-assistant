@@ -118,6 +118,11 @@ final class FrameSlot<T> {
         clear.run();
     }
 
+    /** Invalidates even a completed ASR preview while keeping later captures available. */
+    void invalidate() {
+        discard();
+    }
+
     synchronized void close() {
         closed = true;
         discard();

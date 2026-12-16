@@ -17,7 +17,7 @@ public final class RootCommands {
 
     /**
      * Fixed, argument-free capture command: the daemon runs {@code screencap} and streams the
-     * PNG bytes back through the per-request FIFO. No path ever reaches the shell, so no
+     * JPEG bytes back through the per-request FIFO. No path ever reaches the shell, so no
      * screenshot file can be created, redirected or left behind on the disk.
      */
     public static String captureStream() {

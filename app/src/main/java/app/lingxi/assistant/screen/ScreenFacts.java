@@ -19,6 +19,8 @@ public final class ScreenFacts {
         private final int nodeId;
         private final String text;
         private final String description;
+        private final String ownText;
+        private final String ownDescription;
         private final boolean clickable;
         private final boolean focused;
         private final boolean selected;
@@ -34,6 +36,8 @@ public final class ScreenFacts {
             this.nodeId = node.getId();
             this.text = node.getText();
             this.description = node.getDescription();
+            this.ownText = node.getOwnText();
+            this.ownDescription = node.getOwnDescription();
             this.clickable = node.isClickable();
             this.focused = node.isFocused();
             this.selected = node.isSelected();
@@ -49,11 +53,15 @@ public final class ScreenFacts {
         public int nodeId() { return nodeId; }
         public String text() { return text; }
         public String description() { return description; }
+        public String ownText() { return ownText; }
+        public String ownDescription() { return ownDescription; }
         public boolean clickable() { return clickable; }
         public boolean focused() { return focused; }
         public boolean selected() { return selected; }
         public boolean enabled() { return enabled; }
         public boolean visible() { return visible; }
+        public int top() { return top; }
+        public int bottom() { return bottom; }
         public String contentType() { return contentType; }
         public boolean containsLabel(String label) {
             return text.contains(label) || description.contains(label);
@@ -63,7 +71,7 @@ public final class ScreenFacts {
         public boolean isUpperLeftBlank(int displayWidth, int displayHeight) {
             int width = right - left;
             int height = bottom - top;
-            return text.isEmpty() && description.isEmpty()
+            return ownText.isEmpty() && ownDescription.isEmpty()
                     && left < 999 / 2 && top < 999 / 2
                     && width >= 999 / 5 && height >= 999 / 6;
         }
