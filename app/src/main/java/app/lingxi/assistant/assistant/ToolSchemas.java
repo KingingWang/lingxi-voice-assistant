@@ -83,7 +83,7 @@ final class ToolSchemas {
         properties.put("title", schema("string", "当前用户原话中的精确片名，1到60个字符"));
         properties.put("content_type", type);
         return new ToolSpec("screen_navigate",
-                "在已适配的唯一影视结果或详情页执行受控短流程；不接受脚本或自定义步骤。",
+                "在已适配的精确片名结果或详情页执行受控短流程；不接受脚本或自定义步骤。",
                 object(properties, "goal", "title", "content_type"), true);
     }
 

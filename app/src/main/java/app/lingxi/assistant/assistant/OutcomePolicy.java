@@ -20,7 +20,7 @@ final class OutcomePolicy {
     private OutcomePolicy() { }
 
     static String finalReply(TaskSession task, String proposed) {
-        if (!task.skillEntered) return proposed;
+        if (!task.skillEntered && !task.goalAttempted) return proposed;
         Evidence value = task.evidence;
         if (task.dispatchUnknown) return "没能确认指令是否发出。";
         if (value.target == TriState.YES && value.fullscreen == TriState.YES) {

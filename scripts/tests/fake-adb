@@ -6,6 +6,9 @@
 # - FAKE_ADB_LOG  optional; every invocation is appended here (one line, "$*")
 # - FAKE_FAIL_ON  optional; ERE — any adb invocation whose full command line matches
 #                 fails with exit 1 (used to simulate mid-deploy failures)
+# - FAKE_ACCESSIBILITY_NEVER_CONNECT=1     authorization succeeds, connection never appears
+# - FAKE_ACCESSIBILITY_CONNECT_AFTER=N    connection appears on dumpsys poll N
+# - FAKE_ACCESSIBILITY_REQUIRE_REBIND=1   connection requires remove/add of the Lingxi component
 #
 # Device state layout under $FAKE_DEV:
 # - prop/model, prop/sdk, prop/uid, prop/fingerprint, prop/appgid
@@ -52,7 +55,7 @@ simulate_copies() {
 }
 
 run_shell() {
-  local cmd="$1" key pkg f value
+  local cmd="$1" key pkg f value polls after
   if fail_on "$cmd"; then return 1; fi
   if printf '%s' "$cmd" | grep -q 'cp /data/local/tmp/'; then
     simulate_copies "$cmd"
@@ -111,6 +114,35 @@ run_shell() {
       value="${*:-}"
       mkdir -p "$DEV/settings"
       printf '%s\n' "$value" > "$DEV/settings/$key"
+      if [ "$key" = "enabled_accessibility_services" ]; then
+        case ":$value:" in
+          *':app.lingxi.assistant/.screen.ScreenAccessibilityService:'*)
+            if [ -f "$DEV/settings/accessibility_component_off" ]; then
+              rm -f "$DEV/settings/accessibility_component_off"
+              printf '1\n' > "$DEV/settings/accessibility_rebound"
+            fi
+            ;;
+          *) printf '1\n' > "$DEV/settings/accessibility_component_off" ;;
+        esac
+      fi
+      return 0 ;;
+    'dumpsys accessibility')
+      polls="$(cat "$DEV/settings/accessibility_polls" 2>/dev/null || printf '0')"
+      polls=$((polls + 1))
+      printf '%s\n' "$polls" > "$DEV/settings/accessibility_polls"
+      if [ "$(cat "$DEV/settings/accessibility_enabled")" = "1" ] \
+          && grep -Fq 'app.lingxi.assistant/.screen.ScreenAccessibilityService' \
+            "$DEV/settings/enabled_accessibility_services" \
+          && [ -z "${FAKE_ACCESSIBILITY_NEVER_CONNECT:-}" ] \
+          && { [ -z "${FAKE_ACCESSIBILITY_REQUIRE_REBIND:-}" ] \
+            || [ -f "$DEV/settings/accessibility_rebound" ]; }; then
+        after="${FAKE_ACCESSIBILITY_CONNECT_AFTER:-1}"
+        if [ "$polls" -ge "$after" ]; then
+          printf 'User state[services:{Service[label=灵犀 AI 助手, feedbackType[FEEDBACK_GENERIC]]}]\n'
+          return 0
+        fi
+      fi
+      printf 'User state[services:{}]\n'
       return 0 ;;
     'pm uninstall '*)
       set -- $cmd

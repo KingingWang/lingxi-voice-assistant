@@ -11,6 +11,7 @@ public final class FeedbackSettings {
     public static final String KEY_SIZE = "feedback_size";
     public static final String KEY_POSITION = "feedback_position";
     public static final String KEY_DURATION = "feedback_duration";
+    public static final String KEY_STATUS_ONLY_MIGRATION = "feedback_status_only_v1";
 
     public static final String SIZE_STANDARD = "standard";
     public static final String SIZE_LARGE = "large";
@@ -40,7 +41,10 @@ public final class FeedbackSettings {
     }
 
     public static FeedbackSettings defaults() {
-        return new FeedbackSettings(false, true, true, false,
+        // Subtitles and echo stay off by default: the status capsule alone gives the
+        // family a visible cue, and on-demand overlay hiding no longer competes with
+        // screen capture for the accessibility window.
+        return new FeedbackSettings(false, true, false, false,
                 SIZE_STANDARD, POSITION_BOTTOM, DURATION_STANDARD);
     }
 
@@ -80,6 +84,11 @@ public final class FeedbackSettings {
 
     public boolean showsSubtitles() {
         return enabled && subtitles;
+    }
+
+    /** One-time upgrade path for existing installs that persisted the old subtitle defaults. */
+    public FeedbackSettings statusOnly() {
+        return new FeedbackSettings(enabled, status, false, false, size, position, duration);
     }
 
     private static boolean booleanValue(Object value, boolean fallback) {

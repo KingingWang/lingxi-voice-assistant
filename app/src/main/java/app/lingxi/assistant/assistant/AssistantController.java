@@ -198,7 +198,8 @@ public final class AssistantController {
     }
 
     private void run(TaskSession task, AndroidPort device, String user) {
-        TaskRunner runner = new TaskRunner(task, device, user, directCommands);
+        TaskRunner runner = new TaskRunner(task, device, user, directCommands,
+                VideoProfiles.production(context));
         String reply;
         try {
             reply = runner.run();
@@ -379,14 +380,30 @@ public final class AssistantController {
             task.check();
             long start = task.clock.getAsLong();
             frameWaitMs = 0;
-            ChatResponse response = client.stream(source, task.settings.model, task.token,
-                    task.remaining());
+            ChatResponse response;
+            try {
+                response = client.stream(source, task.settings.model, task.token,
+                        task.remaining());
+            } catch (ChatClient.HttpStatusException error) {
+                // Status only: response bodies may echo prompts, credentials or image data.
+                Log.w(TAG, "model HTTP status=" + error.getStatus());
+                throw error;
+            } catch (ChatClient.ProtocolException error) {
+                Log.w(TAG, "model stream protocol error");
+                throw error;
+            } catch (IOException error) {
+                // Exception class only: messages may contain a configured host or other data.
+                Log.w(TAG, "model I/O error=" + error.getClass().getSimpleName());
+                throw error;
+            }
             Log.i(TAG, "model ms=" + (task.clock.getAsLong() - start - frameWaitMs)
                     + "; frameWaitMs=" + frameWaitMs
                     + "; promptTokens=" + response.getPromptTokens()
                     + "; cacheHit=" + response.getPromptCacheHitTokens()
                     + "; cacheMiss=" + response.getPromptCacheMissTokens()
                     + "; toolCalls=" + response.getToolCalls().size()
+                    + "; nativeCalls=" + task.nativeCalls
+                    + "; skill=" + task.skillEntered
                     + "; finish=" + response.getFinishReason()
                     + "; contentChars=" + (response.getContent() == null
                     ? 0 : response.getContent().length()));

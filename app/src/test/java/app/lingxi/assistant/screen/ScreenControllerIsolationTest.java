@@ -68,7 +68,7 @@ public final class ScreenControllerIsolationTest {
         }
 
         @Override public ScreenController.CaptureLease acquire(long timeoutMs) {
-            assertEquals(150L, timeoutMs);
+            assertEquals(400L, timeoutMs);
             events.add("isolate");
             if (fail) throw new IllegalStateException("feedback hide timed out");
             return () -> {
@@ -129,6 +129,43 @@ public final class ScreenControllerIsolationTest {
 
         assertThrows(ScreenSafety.ScreenSafetyException.class, controller::observe);
         assertEquals("[isolate, package, package, window, dismiss, restore]", events.toString());
+        assertEquals(1, gate.releases);
+    }
+
+    @Test public void emptyWindowRootWaitsForTheRealWindowInsteadOfSensitivePage() {
+        List<String> events = new ArrayList<>();
+        FakeWindow window = new FakeWindow(events);
+        window.pkg = "";
+        FakeGate gate = new FakeGate(events);
+        long[] now = {0L};
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), () -> now[0], window, gate,
+                millis -> {
+                    now[0] += millis;
+                    if (now[0] >= 300L) window.pkg = SAFE_PACKAGE;
+                });
+        controller.beginTask(new CancelToken());
+
+        assertThrows(IllegalStateException.class, controller::observe);
+        assertTrue(now[0] >= 300L);
+        assertFalse(events.contains("dismiss"));
+        assertEquals(1, gate.releases);
+    }
+
+    @Test public void stuckEmptyWindowRootHasABoundedFailure() {
+        List<String> events = new ArrayList<>();
+        FakeWindow window = new FakeWindow(events);
+        window.pkg = "";
+        FakeGate gate = new FakeGate(events);
+        long[] now = {0L};
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), () -> now[0], window, gate,
+                millis -> now[0] += millis);
+        controller.beginTask(new CancelToken());
+
+        assertThrows(IllegalStateException.class, controller::observe);
+        assertTrue(now[0] >= 1_500L);
+        assertTrue(now[0] <= 1_550L);
         assertEquals(1, gate.releases);
     }
 

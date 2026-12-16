@@ -20,6 +20,7 @@ public final class NodeIndex {
         private final String description;
         private final String ownText;
         private final String ownDescription;
+        private final String resourceId;
         private final boolean clickable;
         private final boolean focused;
         private final boolean selected;
@@ -54,11 +55,21 @@ public final class NodeIndex {
         public Node(int id, String text, String description, String ownText,
                     String ownDescription, boolean clickable, boolean focused, boolean selected,
                     boolean enabled, boolean visible, int left, int top, int right, int bottom) {
+            this(id, text, description, ownText, ownDescription, clickable, focused, selected,
+                    enabled, visible, left, top, right, bottom, "");
+        }
+
+        /** Full local metadata. Resource ids and bounds never enter the model node map. */
+        public Node(int id, String text, String description, String ownText,
+                    String ownDescription, boolean clickable, boolean focused, boolean selected,
+                    boolean enabled, boolean visible, int left, int top, int right, int bottom,
+                    String resourceId) {
             this.id = id;
             this.text = text == null ? "" : text;
             this.description = description == null ? "" : description;
             this.ownText = ownText == null ? "" : ownText;
             this.ownDescription = ownDescription == null ? "" : ownDescription;
+            this.resourceId = resourceId == null ? "" : resourceId;
             this.clickable = clickable;
             this.focused = focused;
             this.selected = selected;
@@ -89,6 +100,8 @@ public final class NodeIndex {
         public String getOwnDescription() {
             return ownDescription;
         }
+
+        public String getResourceId() { return resourceId; }
 
         public boolean isClickable() {
             return clickable;
@@ -268,6 +281,9 @@ public final class NodeIndex {
     public List<Object> toMapList(int width, int height) {
         List<Object> list = new ArrayList<>();
         for (Node node : nodes) {
+            // Static nodes are retained only for local page/title/player recognition. Offering
+            // them as model targets would add noise and could suggest a non-actionable tap.
+            if (!node.clickable) continue;
             list.add(node.toMap(width, height));
         }
         return list;

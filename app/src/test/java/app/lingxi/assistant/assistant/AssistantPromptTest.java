@@ -59,6 +59,12 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("黑屏、缓冲、转圈、加载中或播放错误都不能说已播放"));
         assertTrue(prompt.contains("不登录"));
         assertTrue(prompt.contains("禁止重复点击同一结果"));
+        assertTrue(prompt.contains("即使没有说“全屏”"));
+        assertTrue(prompt.contains("必须立即用它执行已适配的“结果→详情→全屏”短流程"));
+        assertTrue(prompt.contains("即使当前正在全屏播放其他节目"));
+        assertTrue(prompt.contains("搜索或详情加载中也一样"));
+        assertTrue(prompt.contains("已适配的影视仓目标工具可以在片名和类型核实后激活唯一首集"));
+        assertTrue(prompt.contains("不得把“后传、第六部、其他季或相似标题”当成目标"));
         assertTrue(prompt.contains("点击预览画面进入全屏"));
         assertTrue(prompt.contains("最多 5 次屏幕动作"));
         assertTrue(prompt.contains("影视或戏曲看图流程的任务最多 40 秒"));

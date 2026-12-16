@@ -109,6 +109,8 @@ public class CommandSafetyTest {
                 "媒体音量保持10",
                 "音量调到10",
                 "音量加",
+                "音量大一点",
+                "音量小一点",
                 "最大音量",
                 "静音",
                 "夏杰播报音量调到10",
@@ -123,6 +125,7 @@ public class CommandSafetyTest {
     @Test public void allowsOnlyExplicitVolumeRequestsAndLeavesOtherCommandsAlone() {
         assertFalse(CommandSafety.isUnrequestedVolumeChange("把音量调到10", "音量调到10"));
         assertFalse(CommandSafety.isUnrequestedVolumeChange("声音大一点", "音量加"));
+        assertFalse(CommandSafety.isUnrequestedVolumeChange("音量大一点", "音量大一点"));
         assertFalse(CommandSafety.isUnrequestedVolumeChange("取消静音", "取消静音"));
         assertFalse(CommandSafety.isUnrequestedVolumeChange(
                 "播放铁齿铜牙纪晓岚", "我想看铁齿铜牙纪晓岚"));

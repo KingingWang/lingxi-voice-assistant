@@ -16,8 +16,8 @@ import app.lingxi.assistant.screen.NodeIndex.Node;
 /** Reads visible nodes and re-resolves their live centers without any model-supplied shell text. */
 public final class ScreenAccessibilityService extends AccessibilityService {
     private static final String TAG = "LingxiScreen";
-    private static final int MAX_NODES = 80;
-    private static final int MAX_VISITED_NODES = 120;
+    private static final int MAX_NODES = 140;
+    private static final int MAX_VISITED_NODES = 180;
     private static final int MAX_DEPTH = 18;
     private static final long OBSERVE_BUDGET_MS = 700L;
     private static final long LIVE_NODE_BUDGET_MS = 1_200L;
@@ -190,6 +190,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         if (current.isClickable() != target.isClickable()) {
             return false;
         }
+        String resourceId = target.getResourceId();
+        if (!resourceId.isEmpty() && !resourceId.equals(current.getViewIdResourceName())) {
+            return false;
+        }
         Rect bounds = new Rect();
         current.getBoundsInScreen(bounds);
         boolean sameBounds = Math.abs(bounds.left - target.getLeft()) <= 24
@@ -263,15 +267,16 @@ public final class ScreenAccessibilityService extends AccessibilityService {
             return new NodeLabelAggregator();
         }
         visited[0]++;
-        // Screenshots already carry static text. The node side channel is only for actions;
-        // only clickable nodes are offered as targets, but every visited node's text is
-        // checked once so non-clickable password/OTP labels and login/QR regions are caught.
+        // Every visited node's text is checked once so non-clickable password/OTP labels and
+        // login/QR regions are caught. Visible static nodes also provide local title/player
+        // evidence, but NodeIndex.toMapList still offers only clickable targets to the model.
         String text = nodeText(node);
         String description = nodeDescription(node);
         if (node.isPassword() || ScreenSafety.isHardSensitive(text) || ScreenSafety.isHardSensitive(description)) {
             scan.staticSensitive = true;
         }
-        if (text.contains("正在搜索") || text.contains("加载中") || text.contains("缓冲")) {
+        if (text.contains("正在搜索") || text.contains("加载中") || text.contains("缓冲")
+                || text.contains("正在获取播放信息")) {
             scan.loading = true;
         }
         if (text.contains("加载失败") || text.contains("播放失败")) scan.error = true;
@@ -296,12 +301,13 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         boolean selected = node.isSelected();
         boolean enabled = node.isEnabled();
         boolean visible = node.isVisibleToUser();
-        if (node.isClickable() && onScreen) {
+        String resourceId = node.getViewIdResourceName();
+        if (onScreen) {
             nodeIndex = scan.nodes.size();
-            scan.nodes.add(new Node(nodeIndex, text, description,
-                    true, focused, selected, enabled, visible,
-                    bounds.left, bounds.top, bounds.right, bounds.bottom));
-            if (focused) scan.focusNodeId = nodeIndex;
+            scan.nodes.add(new Node(nodeIndex, text, description, text, description,
+                    node.isClickable(), focused, selected, enabled, visible,
+                    bounds.left, bounds.top, bounds.right, bounds.bottom, resourceId));
+            if (focused && node.isClickable()) scan.focusNodeId = nodeIndex;
         }
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount && scan.nodes.size() < MAX_NODES
@@ -321,8 +327,8 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         if (nodeIndex >= 0) {
             scan.nodes.set(nodeIndex, new Node(nodeIndex, labels.text(), labels.description(),
                     text, description,
-                    true, focused, selected, enabled, visible,
-                    bounds.left, bounds.top, bounds.right, bounds.bottom));
+                    node.isClickable(), focused, selected, enabled, visible,
+                    bounds.left, bounds.top, bounds.right, bounds.bottom, resourceId));
         }
         return labels;
     }

@@ -38,12 +38,15 @@ public final class ScreenController {
     /** A window event starts a short quiet period; the first event alone is not completion. */
     private static final long AWAIT_QUIET_MS = 250L;
     private static final long MAX_SETTLE_MS = 600L;
-    /** Feedback must be confirmed hidden before the first target-window read. */
-    private static final long CAPTURE_ISOLATION_TIMEOUT_MS = 150L;
+    /** Feedback must be confirmed hidden before the first target-window read. Activity/player
+     *  transitions can briefly block the main thread beyond 150ms on the reviewed TV box. */
+    private static final long CAPTURE_ISOLATION_TIMEOUT_MS = 400L;
     /** The vendor ASR overlay is transient; never publish it as the captured target. */
     private static final String SHARJECK_PACKAGE = "com.peasun.aispeech";
     private static final long ASR_OVERLAY_WAIT_POLL_MS = 50L;
-    private static final long ASR_OVERLAY_WAIT_MAX_MS = 1_200L;
+    private static final long ASR_OVERLAY_WAIT_MAX_MS = 3_000L;
+    private static final long WINDOW_READY_WAIT_POLL_MS = 50L;
+    private static final long WINDOW_READY_WAIT_MAX_MS = 1_500L;
     /** Kept free on every capture so the model call still has time budget afterwards. */
     private static final long MODEL_RESERVE_MS = 1_500L;
     private static final long MIN_SCREENSHOT_TIMEOUT_MS = 1_000L;
@@ -114,6 +117,10 @@ public final class ScreenController {
 
     public interface Clock {
         long now();
+    }
+
+    interface Sleeper {
+        void sleep(long millis) throws InterruptedException;
     }
 
     /**
@@ -194,6 +201,7 @@ public final class ScreenController {
     private final Clock clock;
     private final WindowSource window;
     private final CaptureGate captureGate;
+    private final Sleeper sleeper;
     private final int displayWidth;
     private final int displayHeight;
     private ScreenBudget budget;
@@ -226,12 +234,18 @@ public final class ScreenController {
 
     ScreenController(int displayWidth, int displayHeight, RootBridge shell, Clock clock,
                      WindowSource window, CaptureGate captureGate) {
+        this(displayWidth, displayHeight, shell, clock, window, captureGate, Thread::sleep);
+    }
+
+    ScreenController(int displayWidth, int displayHeight, RootBridge shell, Clock clock,
+                     WindowSource window, CaptureGate captureGate, Sleeper sleeper) {
         this.displayWidth = displayWidth;
         this.displayHeight = displayHeight;
         this.shell = shell;
         this.clock = clock;
         this.window = window;
         this.captureGate = captureGate;
+        this.sleeper = sleeper;
     }
 
     /** Starts a new short task. Every screen action consumes one unit of the shared budget. */
@@ -323,20 +337,19 @@ public final class ScreenController {
             awaitSharjeckRecognizerRelease();
             // Fresh identity gate after isolation: unknown window or sensitive package
             // fails closed before a capture is even queued.
-            String capturedPackage = window.packageName();
-            if (capturedPackage == null) {
-                throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
-            }
+            String capturedPackage = awaitReadablePackage();
             stage = "window";
             int capturedWindow = window.windowId();
             ScreenSafety.checkPackageName(capturedPackage);
             // One fresh safety scan before the capture starts; the same index is reused for
             // the observation so a capture never serializes behind a second traversal.
-            stage = "nodes";
+            stage = "nodes_read";
             NodeIndex nodes = window.nodes(displayWidth, displayHeight);
             if (nodes == null) {
+                stage = "nodes_empty";
                 throw new IllegalStateException("节点读取不可用，已停止截图");
             }
+            stage = "nodes_safety";
             assertIndexSafe(nodes);
             if (!isSameWindow(capturedPackage, capturedWindow)) {
                 throw new IllegalStateException("窗口已切换，取消采集");
@@ -361,7 +374,7 @@ public final class ScreenController {
                     true, capturedPackage, capturedWindow, nodes.isCoverageComplete());
             publishObservation(observation, clock.now(), sequence);
             Log.i(TAG, "observation timing: capture+encode=" + (clock.now() - started)
-                    + "ms actionableNodes=" + nodes.getNodes().size()
+                    + "ms nodes=" + nodes.getNodes().size()
                     + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial")
                     + " totalMs=" + (clock.now() - observationStarted));
             return observation;
@@ -402,12 +415,39 @@ public final class ScreenController {
                 throw new IllegalStateException("语音识别窗口尚未退出，本次不采集画面");
             }
             try {
-                Thread.sleep(ASR_OVERLAY_WAIT_POLL_MS);
+                sleeper.sleep(ASR_OVERLAY_WAIT_POLL_MS);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new CancelToken.CancelledException();
             }
         }
+    }
+
+    /** Activity transitions can briefly expose no accessibility root. Wait only for that
+     * transient state; a real forbidden package still goes through ScreenSafety immediately. */
+    private String awaitReadablePackage() {
+        String packageName = window.packageName();
+        if (packageName == null) {
+            throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+        }
+        long deadline = clock.now() + WINDOW_READY_WAIT_MAX_MS;
+        while (packageName.trim().isEmpty()) {
+            checkPermission();
+            if (clock.now() >= deadline) {
+                throw new IllegalStateException("当前窗口尚未就绪，已暂停本次截图");
+            }
+            try {
+                sleeper.sleep(WINDOW_READY_WAIT_POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancelToken.CancelledException();
+            }
+            packageName = window.packageName();
+            if (packageName == null) {
+                throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+            }
+        }
+        return packageName;
     }
 
     /**
@@ -482,6 +522,9 @@ public final class ScreenController {
             String packageName = window.packageName();
             if (packageName == null) {
                 throw new IllegalStateException("无障碍未开启，已停止本地页面探测");
+            }
+            if (packageName.trim().isEmpty()) {
+                throw new IllegalStateException("当前窗口尚未就绪，已暂停本地页面探测");
             }
             int windowId = window.windowId();
             ScreenSafety.checkPackageName(packageName);
@@ -727,6 +770,9 @@ public final class ScreenController {
         String currentPackage = window.packageName();
         if (currentPackage == null) {
             throw new IllegalStateException("无障碍未开启，已停用屏幕动作以防止误操作系统设置");
+        }
+        if (currentPackage.trim().isEmpty()) {
+            throw new IllegalStateException("当前窗口尚未就绪，已暂停屏幕动作");
         }
         ScreenSafety.checkPackageName(currentPackage);
         NodeIndex index = window.nodes(displayWidth, displayHeight);

@@ -14,6 +14,7 @@
 # - LINGXI_ALLOW_DOWNGRADE=1  permit installing a lower versionCode over a higher one
 # - LINGXI_BACKUP_ROOT        override backup location (default: $ROOT/build/deploy-backup)
 # - LINGXI_SETTLE_SECONDS     settle delay around accessibility writes (default: 1)
+# - LINGXI_ACCESSIBILITY_CHECKS  polls per connection attempt before a component rebind (default: 20)
 #
 # The new APK is verified locally before anything touches the device: versionCode is read
 # with aapt and the signing certificate with apksigner. For upgrades the certificate must
@@ -28,6 +29,10 @@ APK="${1:-$ROOT/app/build/outputs/apk/release/app-release.apk}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_PARENT="${LINGXI_BACKUP_ROOT:-$ROOT/build/deploy-backup}"
 SETTLE="${LINGXI_SETTLE_SECONDS:-1}"
+ACCESSIBILITY_CHECKS="${LINGXI_ACCESSIBILITY_CHECKS:-20}"
+case "$ACCESSIBILITY_CHECKS" in
+  ''|*[!0-9]*|0) die "LINGXI_ACCESSIBILITY_CHECKS must be a positive integer" ;;
+esac
 
 require_serial
 device_preflight
@@ -122,7 +127,8 @@ case "$app_gid" in
   ''|*[!0-9]*) die "cannot read a numeric app GID for $NEW_PACKAGE (got: '${app_gid:-}')" ;;
 esac
 sed "s/__LINGXI_APP_GID__/$app_gid/g" "$ROOT/device/lingxi-screen-bridge" > "$BACKUP/lingxi-screen-bridge"
-adb_shell am force-stop "$NEW_PACKAGE" || true
+# Package replacement already stops the old process. A second force-stop here can kill the
+# new process while system_server is binding its AccessibilityService, leaving a DEAD connection.
 adb_shell setprop ctl.stop sharjeck_wake_watchdog || true
 adb_shell setprop ctl.stop lingxi_screen_bridge || true
 adb_shell setprop ctl.stop lingxi_network_guard || true
@@ -164,25 +170,60 @@ adb_shell 'if ! ps -ef | grep -F "/vendor/bin/lingxi-screen-bridge" | grep -v gr
 adb_shell cmd activity start-foreground-service --user 0 -n "$NEW_SERVICE"
 
 # Package-replace callbacks can remove a newly written accessibility entry asynchronously.
-# Enable only after installation and service startup have settled, then fail deployment if
-# the component does not remain in the enabled list, restoring the previous settings.
+# Enable only after installation and service startup have settled. An authorization string is
+# not sufficient: system_server must report the real connection before deployment can succeed.
 sleep "$SETTLE"
 current="$(adb_shell settings get secure enabled_accessibility_services)"
 component="$NEW_PACKAGE/.screen.ScreenAccessibilityService"
+
+accessibility_connected() {
+  adb_shell dumpsys accessibility | grep -F 'Service[label=灵犀 AI 助手,' >/dev/null
+}
+
+wait_for_accessibility() {
+  local attempt
+  for ((attempt = 0; attempt < ACCESSIBILITY_CHECKS; attempt++)); do
+    if accessibility_connected; then return 0; fi
+    if [ "$attempt" -lt "$((ACCESSIBILITY_CHECKS - 1))" ]; then sleep "$SETTLE"; fi
+  done
+  return 1
+}
+
+restore_accessibility_settings() {
+  adb_shell settings put secure enabled_accessibility_services "$ACCESSIBILITY_SERVICES_OLD" || true
+  adb_shell settings put secure accessibility_enabled "$ACCESSIBILITY_ENABLED_OLD" || true
+}
+
 case ":$current:" in
   *":$component:"*) updated="$current" ;;
   *) if [ -z "$current" ] || [ "$current" = "null" ]; then updated="$component"; else updated="$current:$component"; fi ;;
 esac
-adb_shell settings put secure accessibility_enabled 1
 adb_shell settings put secure enabled_accessibility_services "$updated"
+adb_shell settings put secure accessibility_enabled 1
 sleep "$SETTLE"
 enabled="$(adb_shell settings get secure enabled_accessibility_services)"
 case ":$enabled:" in
   *":$component:"*) ;;
   *)
-    adb_shell settings put secure enabled_accessibility_services "$ACCESSIBILITY_SERVICES_OLD" || true
-    adb_shell settings put secure accessibility_enabled "$ACCESSIBILITY_ENABLED_OLD" || true
+    restore_accessibility_settings
     die "accessibility service did not stay enabled: $component (previous accessibility settings restored)"
     ;;
 esac
+if ! wait_for_accessibility; then
+  # Rebind only Lingxi; do not interrupt the other accessibility services or toggle Wi-Fi/Bluetooth.
+  without=""
+  IFS=':' read -r -a entries <<< "$enabled"
+  for entry in ${entries[@]+"${entries[@]}"}; do
+    [ -n "$entry" ] && [ "$entry" != "$component" ] || continue
+    if [ -z "$without" ]; then without="$entry"; else without="$without:$entry"; fi
+  done
+  adb_shell settings put secure enabled_accessibility_services "$without"
+  sleep "$SETTLE"
+  adb_shell settings put secure enabled_accessibility_services "$updated"
+  adb_shell settings put secure accessibility_enabled 1
+  if ! wait_for_accessibility; then
+    restore_accessibility_settings
+    die "accessibility service authorized but not connected: $component (previous accessibility settings restored; backup at $BACKUP)"
+  fi
+fi
 printf 'Deployed %s (%s). Configure the API key in the app before AI testing.\n' "$NEW_PACKAGE" "$SCENARIO"

@@ -56,6 +56,7 @@ Active · 2026-12-16 · Android TV。依据 [产品约束](README.md)、[启动�
 ## Implementation constraints
 
 Java 8、系统 View、Android 9 目标盒。自检不发送个人数据或触发设备控制。变更须经过 JVM、lint 和构建检查。
+部署验收必须确认系统已建立真实无障碍连接；授权字符串或应用服务进程存在不等于可以截图和操作。
 
 ## Open questions
 

@@ -29,6 +29,8 @@ final class TaskSession {
     boolean privateReply;
     boolean submitted;
     boolean skillEntered;
+    boolean goalAttempted;
+    boolean noticeSearchPending;
     boolean reviewOnly;
     boolean dispatchUnknown;
     GoalSpec goal;

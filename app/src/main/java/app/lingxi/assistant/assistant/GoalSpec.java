@@ -12,9 +12,10 @@ import app.lingxi.assistant.llm.ToolCall;
 final class GoalSpec {
     enum ContentType { TV_SERIES, MOVIE }
 
-    private static final Pattern GOAL = Pattern.compile(
-            "(电视剧|电影)\\s*[《「『]?\\s*(.*?)\\s*[》」』]?\\s*"
-                    + "(?:，|,|。|；|;|并且|并|然后|再|还要|我要|我想|请|帮我|给我)?\\s*全屏");
+    private static final Pattern QUOTED_GOAL = Pattern.compile(
+            "(电视剧|电影)\\s*[《「『]\\s*([^》」』]{1,60}?)\\s*[》」』]");
+    private static final Pattern PLAIN_GOAL = Pattern.compile(
+            "(电视剧|电影)\\s*([^，,。；;！？!?]{1,60})");
     private static final Pattern NATIVE_SEARCH = Pattern.compile("^我想看(电视剧|电影)(.+)$");
 
     final String title;
@@ -32,12 +33,19 @@ final class GoalSpec {
             return null;
         }
         String value = Normalizer.normalize(user.trim(), Normalizer.Form.NFKC);
-        if (!value.contains("全屏") || value.matches(".*(第\\s*[0-9一二三四五六七八九十百]+\\s*[集季期]).*")) {
+        if (value.matches(".*(第\\s*[0-9一二三四五六七八九十百]+\\s*[集季期]).*")
+                || value.matches(".*(吗|什么|哪些|演员|剧情|介绍|好看|怎么样|\\?|？).*")
+                || !value.matches(".*(播放|想看|要看|找|搜|看).*")) {
             return null;
         }
-        Matcher matcher = GOAL.matcher(value);
-        if (!matcher.find()) return null;
+        Matcher matcher = QUOTED_GOAL.matcher(value);
+        boolean quoted = matcher.find();
+        if (!quoted) {
+            matcher = PLAIN_GOAL.matcher(value);
+            if (!matcher.find()) return null;
+        }
         String title = cleanTitle(matcher.group(2));
+        if (!quoted) title = cleanPlainTitle(title);
         if (!validTitle(title)) return null;
         ContentType type = "电视剧".equals(matcher.group(1))
                 ? ContentType.TV_SERIES : ContentType.MOVIE;
@@ -47,6 +55,7 @@ final class GoalSpec {
     static GoalSpec fromCall(ToolCall call, String user, String nativeSearch) {
         if (call == null || !"screen_navigate".equals(call.getName())) return null;
         GoalSpec expected = fromUser(user);
+        if (expected == null) expected = fromNativeSearch(nativeSearch, user);
         if (expected == null) return null;
         Map<String, Object> args = call.getArguments();
         if (args.size() != 3 || !"PLAY_FULLSCREEN".equals(args.get("goal"))) return null;
@@ -63,6 +72,38 @@ final class GoalSpec {
             return null;
         }
         return expected;
+    }
+
+    /**
+     * Adopts the model's media-type classification only after it produced one exact native
+     * search for a title already present in the user's words. Bare titles therefore use the
+     * same bounded local loop as explicit "电视剧/电影" requests without guessing locally
+     * that every song or opera title is a television series.
+     */
+    static GoalSpec fromNativeSearch(String command, String user) {
+        if (command == null || user == null || !IntentRouter.allowsNative(user)
+                || ContentRouting.isOperaRequest(user)
+                || user.matches(".*(我想听|我要听|想听|要听|点歌|唱歌|歌曲|音乐|歌手).*")
+                || user.matches(".*播放.*的.*")) {
+            return null;
+        }
+        Matcher match = NATIVE_SEARCH.matcher(command.trim());
+        if (!match.matches()) return null;
+        String title = cleanTitle(match.group(2));
+        if (!validTitle(title)) return null;
+        String normalizedTitle = normalizeTitle(title);
+        if (normalizedTitle.isEmpty()
+                || !normalizeTitle(user).contains(normalizedTitle)) {
+            return null;
+        }
+        ContentType type = "电视剧".equals(match.group(1))
+                ? ContentType.TV_SERIES : ContentType.MOVIE;
+        return new GoalSpec(title, type);
+    }
+
+    String nativeCommand() {
+        return contentType == ContentType.TV_SERIES
+                ? "我想看电视剧" + title : "我想看电影" + title;
     }
 
     private static boolean matchesNativeSearch(GoalSpec goal, String command) {
@@ -95,6 +136,13 @@ final class GoalSpec {
 
     private static String cleanTitle(String value) {
         return value == null ? "" : value.trim().replaceAll("^[《「『<\\s]+|[》」』>\\s]+$", "");
+    }
+
+    private static String cleanPlainTitle(String value) {
+        String title = value == null ? "" : value.trim();
+        title = title.replaceAll("(?:并且|并|然后|再|还要|我要|我想|请|帮我|给我).*$", "");
+        String stripped = title.replaceAll("(?:全屏播放|全屏|播放|观看)+$", "").trim();
+        return stripped.codePointCount(0, stripped.length()) >= 2 ? stripped : title;
     }
 
     private static boolean validTitle(String title) {

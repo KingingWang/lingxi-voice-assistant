@@ -226,6 +226,46 @@ t_migration_happy() {
   [ -n "$rw" ] && [ -n "$ro" ] && [ "$ro" -gt "$rw" ] \
     || { note 'vendor not remounted rw then ro'; ok=0; }
   log_has 'ctl.start sharjeck_wake_watchdog' || { note 'watchdog not restarted'; ok=0; }
+  log_has 'dumpsys accessibility' || { note 'real accessibility connection not checked'; ok=0; }
+  log_has_not "am force-stop $NEW_PACKAGE" \
+    || { note 'new app force-stopped during accessibility binding'; ok=0; }
+  finish_case $((1 - ok))
+}
+
+t_accessibility_connection_failure() {
+  start_case accessibility_connection_failure
+  run_deploy FAKE_ACCESSIBILITY_NEVER_CONNECT=1 LINGXI_ACCESSIBILITY_CHECKS=2; rc=$?
+  ok=1
+  [ "$rc" = "1" ] || { note "expected exit 1, got $rc"; ok=0; }
+  grep -q 'authorized but not connected' "$WORK/out-$CASE" \
+    || { note 'missing real-connection failure'; ok=0; }
+  [ "$(cat "$DEV/settings/accessibility_enabled")" = "0" ] \
+    || { note 'master switch not restored after connection failure'; ok=0; }
+  grep -q 'null' "$DEV/settings/enabled_accessibility_services" \
+    || { note 'service list not restored after connection failure'; ok=0; }
+  finish_case $((1 - ok))
+}
+
+t_accessibility_delayed_connection() {
+  start_case accessibility_delayed_connection
+  run_deploy FAKE_ACCESSIBILITY_CONNECT_AFTER=3 LINGXI_ACCESSIBILITY_CHECKS=4; rc=$?
+  ok=1
+  [ "$rc" = "0" ] || { note "expected exit 0, got $rc"; ok=0; }
+  [ "$(cat "$DEV/settings/accessibility_polls")" = "3" ] \
+    || { note 'deployment did not wait for the delayed connection'; ok=0; }
+  [ ! -f "$DEV/settings/accessibility_rebound" ] \
+    || { note 'delayed connection caused an unnecessary rebind'; ok=0; }
+  finish_case $((1 - ok))
+}
+
+t_accessibility_component_rebind_recovers() {
+  start_case accessibility_component_rebind
+  run_deploy FAKE_ACCESSIBILITY_REQUIRE_REBIND=1 LINGXI_ACCESSIBILITY_CHECKS=2; rc=$?
+  ok=1
+  [ "$rc" = "0" ] || { note "expected exit 0, got $rc"; ok=0; }
+  [ -f "$DEV/settings/accessibility_rebound" ] \
+    || { note 'component was not rebound after the failed initial connection'; ok=0; }
+  log_has 'dumpsys accessibility' || { note 'connection was not rechecked'; ok=0; }
   finish_case $((1 - ok))
 }
 
@@ -457,6 +497,9 @@ t_fail_closed_without_build_tools
 t_migration_without_old_package
 t_missing_required_vendor_file
 t_migration_happy
+t_accessibility_connection_failure
+t_accessibility_delayed_connection
+t_accessibility_component_rebind_recovers
 t_upgrade_signature_mismatch
 t_upgrade_blocks_downgrade
 t_upgrade_happy

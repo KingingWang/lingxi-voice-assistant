@@ -33,9 +33,11 @@ public final class FeedbackPrivacyTest {
         FeedbackSettings defaults = FeedbackSettings.from(new HashMap<>());
         assertFalse(defaults.enabled);
         assertTrue(defaults.status);
-        assertTrue(defaults.subtitles);
+        assertFalse(defaults.subtitles);
         assertFalse(defaults.echo);
         assertEquals(34, defaults.subtitleSp());
+        assertFalse(defaults.showsSubtitles());
+        assertFalse(defaults.showsAnything());
 
         Map<String, Object> values = new HashMap<>();
         values.put(FeedbackSettings.KEY_ENABLED, true);
@@ -47,5 +49,30 @@ public final class FeedbackPrivacyTest {
         assertEquals(FeedbackSettings.SIZE_STANDARD, parsed.size);
         assertEquals(FeedbackSettings.POSITION_BOTTOM, parsed.position);
         assertEquals(FeedbackSettings.DURATION_STANDARD, parsed.duration);
+    }
+
+    @Test public void enabledSettingsShowOnlyTheStatusCapsuleByDefault() {
+        Map<String, Object> values = new HashMap<>();
+        values.put(FeedbackSettings.KEY_ENABLED, true);
+        FeedbackSettings parsed = FeedbackSettings.from(values);
+
+        assertTrue(parsed.showsAnything());
+        assertFalse(parsed.showsSubtitles());
+        assertFalse(parsed.echo);
+    }
+
+    @Test public void oldPersistedTextSettingsCanMigrateWithoutChangingOtherPreferences() {
+        FeedbackSettings old = new FeedbackSettings(true, true, true, true,
+                FeedbackSettings.SIZE_LARGE, FeedbackSettings.POSITION_TOP,
+                FeedbackSettings.DURATION_EXTENDED);
+        FeedbackSettings migrated = old.statusOnly();
+
+        assertTrue(migrated.enabled);
+        assertTrue(migrated.status);
+        assertFalse(migrated.subtitles);
+        assertFalse(migrated.echo);
+        assertEquals(FeedbackSettings.SIZE_LARGE, migrated.size);
+        assertEquals(FeedbackSettings.POSITION_TOP, migrated.position);
+        assertEquals(FeedbackSettings.DURATION_EXTENDED, migrated.duration);
     }
 }

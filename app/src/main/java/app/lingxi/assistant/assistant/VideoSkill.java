@@ -26,15 +26,33 @@ final class VideoSkill {
                 && profile.isVerifiedHomePage(facts);
     }
 
+    String homeRetryState(ScreenFacts facts) {
+        if (profile == null) return "no_adapter";
+        if (facts == null) return "no_facts";
+        if (!facts.isCoverageComplete()) return "partial";
+        if (facts.hasError()) return "page_error";
+        if (!profile.supports(facts.packageName())) return "unsupported_app";
+        return profile.homePageState(facts);
+    }
+
+    boolean isUnverifiedPage(ScreenFacts facts) {
+        return facts != null && profile != null && profile.supports(facts.packageName())
+                && !profile.isVerifiedHomePage(facts)
+                && !profile.isVerifiedResultsPage(facts)
+                && !profile.isVerifiedDetailPage(facts)
+                && !profile.isVerifiedFullscreen(facts);
+    }
+
     Decision next(GoalSpec goal, ScreenFacts facts, TaskNotebook notebook) {
         if (goal == null || facts == null || notebook == null || profile == null) {
             return Decision.handoff("missing context");
         }
         if (!facts.isCoverageComplete()) return Decision.handoff("incomplete scan");
         if (!profile.supports(facts.packageName())) return Decision.handoff("unsupported app");
+        if (profile.isDismissibleNotice(facts)) {
+            return Decision.back(facts.pageKey(), "startup_notice", "DISMISS_NOTICE");
+        }
         if (facts.hasError()) return Decision.handoff("page error");
-        if (facts.page() == ScreenFacts.Page.SEARCH_LOADING) return Decision.waitForChange();
-
         if (profile.isVerifiedFullscreen(facts)) {
             if (profile.targetEvidence(facts, goal.title, goal.contentType.name())
                     != VideoProfile.TargetEvidence.YES) {
@@ -46,43 +64,95 @@ final class VideoSkill {
             return Decision.review("已经进入全屏，还没确认开始播放。");
         }
 
+        if (facts.page() == ScreenFacts.Page.SEARCH_LOADING
+                || profile.isSearchPending(facts)) return Decision.waitForChange();
+
         if (profile.isVerifiedDetailPage(facts)) {
-            if (profile.targetEvidence(facts, goal.title, goal.contentType.name())
-                    != VideoProfile.TargetEvidence.YES) {
+            VideoProfile.TargetEvidence targetEvidence = profile.targetEvidence(
+                    facts, goal.title, goal.contentType.name());
+            if (targetEvidence == VideoProfile.TargetEvidence.NO) {
                 return Decision.handoff("detail target mismatch");
             }
             ScreenFacts.Candidate preview = profile.previewNode(facts);
-            if (!actionable(preview) || !profile.isPreviewPlaying(facts, preview)) {
-                return Decision.handoff("no verified playing preview");
+            boolean previewReady = actionable(preview)
+                    && profile.isPreviewPlaying(facts, preview);
+            if (targetEvidence == VideoProfile.TargetEvidence.UNKNOWN
+                    && !(previewReady && profile.hasTargetTitle(facts, goal.title))) {
+                return Decision.handoff("detail target unverified");
+            }
+            ScreenFacts.Candidate episode = previewReady
+                    ? null : profile.firstEpisode(facts);
+            if (!previewReady && !actionable(episode)) {
+                return Decision.handoff("no verified playback entry");
             }
             String page = facts.pageKey();
-            String target = "preview:" + Integer.toHexString(
+            String actionType = previewReady ? "TAP_PREVIEW"
+                    : episode.focused() || episode.selected()
+                    ? "ACTIVATE_FIRST_EPISODE" : "TAP_FIRST_EPISODE";
+            String target = (previewReady ? "preview:" : "first_episode:") + Integer.toHexString(
                     GoalSpec.normalizeTitle(goal.title).hashCode());
-            if (notebook.beforeAction(page, target, "TAP_PREVIEW") != TaskNotebook.Gate.ALLOW) {
+            if (notebook.beforeAction(page, target, actionType) != TaskNotebook.Gate.ALLOW) {
                 return Decision.review("已停止重复操作。");
             }
-            return Decision.tapNode(preview.nodeId(), page, target, "TAP_PREVIEW");
+            ScreenFacts.Candidate playback = previewReady ? preview : episode;
+            return Decision.tapNode(playback.nodeId(), page, target, actionType);
         }
 
         if (profile.isVerifiedResultsPage(facts)) {
             ScreenFacts.Candidate result = profile.uniqueResult(
                     facts, goal.title, goal.contentType.name());
-            if (!actionable(result)) return Decision.handoff("ambiguous or missing result");
+            if (actionable(result) && profile.shouldRevealEarlierResults(facts)
+                    && !notebook.hasActionType("SCROLL_RESULTS_EARLIER")
+                    && !notebook.hasActionType("SCROLL_RESULTS")) {
+                ScreenFacts.Candidate grid = profile.resultsScroll(facts);
+                if (scrollable(grid)) {
+                    String page = facts.pageKey();
+                    String target = "results_earlier";
+                    String actionType = "SCROLL_RESULTS_EARLIER";
+                    if (notebook.beforeAction(page, target, actionType)
+                            != TaskNotebook.Gate.ALLOW) {
+                        return Decision.review("已停止重复操作。");
+                    }
+                    return Decision.swipe(grid.nodeId(), page, target, actionType);
+                }
+            }
+            if (!actionable(result)) {
+                ScreenFacts.Candidate grid = notebook.hasActionType("SCROLL_RESULTS")
+                        ? null : profile.resultsScroll(facts);
+                if (!scrollable(grid)) {
+                    return Decision.handoff("ambiguous or missing result");
+                }
+                String page = facts.pageKey();
+                String target = "results";
+                String actionType = "SCROLL_RESULTS";
+                if (notebook.beforeAction(page, target, actionType)
+                        != TaskNotebook.Gate.ALLOW) {
+                    return Decision.review("已停止重复操作。");
+                }
+                return Decision.swipe(grid.nodeId(), page, target, actionType);
+            }
             String page = facts.pageKey();
             String target = "result:" + Integer.toHexString(
                     GoalSpec.normalizeTitle(goal.title).hashCode());
-            if (notebook.beforeAction(page, target, "TAP_RESULT") != TaskNotebook.Gate.ALLOW) {
+            String actionType = result.focused() || result.selected()
+                    ? "ACTIVATE_RESULT" : "TAP_RESULT";
+            if (notebook.beforeAction(page, target, actionType) != TaskNotebook.Gate.ALLOW) {
                 return Decision.review("已停止重复操作。");
             }
-            return Decision.tapNode(result.nodeId(), page, target, "TAP_RESULT");
+            return Decision.tapNode(result.nodeId(), page, target, actionType);
         }
 
-        return Decision.handoff("unrecognized page");
+        return Decision.handoff(profile.unrecognizedPageState(facts));
     }
 
     private static boolean actionable(ScreenFacts.Candidate candidate) {
         return candidate != null && candidate.clickable() && candidate.enabled()
                 && candidate.visible() && candidate.nodeId() >= 0;
+    }
+
+    private static boolean scrollable(ScreenFacts.Candidate candidate) {
+        return candidate != null && candidate.enabled() && candidate.visible()
+                && candidate.nodeId() >= 0;
     }
 
     OutcomePolicy.Evidence evidence(GoalSpec goal, ScreenFacts facts) {
@@ -116,7 +186,7 @@ final class VideoSkill {
     }
 
     static final class Decision {
-        enum Kind { TAP_NODE, WAIT, REVIEW, HANDOFF, COMPLETED }
+        enum Kind { TAP_NODE, SWIPE, KEY_BACK, WAIT, REVIEW, HANDOFF, COMPLETED }
 
         final Kind kind;
         final int nodeId;
@@ -137,6 +207,14 @@ final class VideoSkill {
 
         static Decision tapNode(int nodeId, String pageKey, String targetKey, String actionType) {
             return new Decision(Kind.TAP_NODE, nodeId, pageKey, targetKey, actionType, "");
+        }
+
+        static Decision swipe(int nodeId, String pageKey, String targetKey, String actionType) {
+            return new Decision(Kind.SWIPE, nodeId, pageKey, targetKey, actionType, "");
+        }
+
+        static Decision back(String pageKey, String targetKey, String actionType) {
+            return new Decision(Kind.KEY_BACK, -1, pageKey, targetKey, actionType, "");
         }
 
         static Decision waitForChange() {

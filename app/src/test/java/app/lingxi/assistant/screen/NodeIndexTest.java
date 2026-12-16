@@ -121,4 +121,21 @@ public class NodeIndexTest {
         assertFalse(uploaded.contains("enabled"));
         assertFalse(uploaded.contains("visible"));
     }
+
+    @Test public void staticResourceMetadataStaysLocalAndIsNotOfferedAsATarget() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(new Node(0, "红楼梦", "", "红楼梦", "", false,
+                false, false, true, true, 10, 10, 80, 40,
+                "com.huawei.himovceie:id/tvName"));
+        nodes.add(new Node(1, "可点击卡片", "", "", "", true,
+                false, false, true, true, 0, 0, 100, 100, ""));
+        NodeIndex index = new NodeIndex(nodes);
+
+        assertEquals("com.huawei.himovceie:id/tvName", nodes.get(0).getResourceId());
+        String uploaded = app.lingxi.assistant.util.Json.write(index.toMapList(100, 100));
+        assertFalse(uploaded.contains("resource"));
+        assertFalse(uploaded.contains("红楼梦"));
+        assertTrue(uploaded.contains("clickable"));
+        assertEquals(1, index.toMapList(100, 100).size());
+    }
 }

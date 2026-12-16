@@ -21,6 +21,7 @@ public final class ScreenFacts {
         private final String description;
         private final String ownText;
         private final String ownDescription;
+        private final String resourceId;
         private final boolean clickable;
         private final boolean focused;
         private final boolean selected;
@@ -38,6 +39,7 @@ public final class ScreenFacts {
             this.description = node.getDescription();
             this.ownText = node.getOwnText();
             this.ownDescription = node.getOwnDescription();
+            this.resourceId = node.getResourceId();
             this.clickable = node.isClickable();
             this.focused = node.isFocused();
             this.selected = node.isSelected();
@@ -55,6 +57,7 @@ public final class ScreenFacts {
         public String description() { return description; }
         public String ownText() { return ownText; }
         public String ownDescription() { return ownDescription; }
+        public String resourceId() { return resourceId; }
         public boolean clickable() { return clickable; }
         public boolean focused() { return focused; }
         public boolean selected() { return selected; }
@@ -62,6 +65,8 @@ public final class ScreenFacts {
         public boolean visible() { return visible; }
         public int top() { return top; }
         public int bottom() { return bottom; }
+        public int left() { return left; }
+        public int right() { return right; }
         public String contentType() { return contentType; }
         public boolean containsLabel(String label) {
             return text.contains(label) || description.contains(label);
@@ -78,7 +83,7 @@ public final class ScreenFacts {
 
         private static String contentType(String label) {
             String value = label == null ? "" : label;
-            if (value.contains("电视剧")) return "TV_SERIES";
+            if (value.contains("电视剧") || value.contains("类型：电视")) return "TV_SERIES";
             if (value.contains("电影")) return "MOVIE";
             return "";
         }

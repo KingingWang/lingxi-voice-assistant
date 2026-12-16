@@ -50,10 +50,13 @@ public final class IntentRouterTest {
 
     @Test public void editableWhitelistAddsMediaAndVolumeControls() {
         Map<String, String> direct = directCommands();
-        for (String command : new String[]{"上一首", "下一首", "暂停", "继续放", "继续播放",
-                "音量调大", "音量调小", "音量大一点", "音量小一点"}) {
+        for (String command : new String[]{"上一首", "下一首", "暂停", "继续放", "继续播放"}) {
             assertEquals(command, IntentRouter.fastCommand(command, favorites(), direct));
         }
+        assertEquals("音量大一点", IntentRouter.fastCommand("音量调大", favorites(), direct));
+        assertEquals("音量小一点", IntentRouter.fastCommand("音量调小", favorites(), direct));
+        assertEquals("音量大一点", IntentRouter.fastCommand("音量大一点", favorites(), direct));
+        assertEquals("音量小一点", IntentRouter.fastCommand("音量小一点", favorites(), direct));
         assertEquals("上一首", IntentRouter.fastCommand("帮我上一首", favorites(), direct));
         assertEquals("", IntentRouter.fastCommand("上一首吗", favorites(), direct));
         assertEquals("", IntentRouter.fastCommand("不要上一首", favorites(), direct));

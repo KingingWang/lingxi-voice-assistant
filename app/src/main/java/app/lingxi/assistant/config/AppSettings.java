@@ -72,6 +72,11 @@ public final class AppSettings {
     public AppSettings(Context context) {
         preferences = context.getApplicationContext()
                 .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!preferences.getBoolean(FeedbackSettings.KEY_STATUS_ONLY_MIGRATION, false)) {
+            editFeedback(getFeedbackSettings().statusOnly())
+                    .putBoolean(FeedbackSettings.KEY_STATUS_ONLY_MIGRATION, true)
+                    .commit();
+        }
     }
 
     public String getBaseUrl() {

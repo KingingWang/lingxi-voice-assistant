@@ -59,6 +59,14 @@ public class FrameSlotTest {
         assertEquals(2, slot.take(100).intValue());
     }
 
+    @Test public void directCaptureFailureIsNotMisreportedAsAnEmptyFrame() {
+        FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true, () -> {
+            throw new SecurityException("revoked");
+        }, () -> true, () -> { });
+
+        assertThrows(SecurityException.class, () -> slot.take(100));
+    }
+
     @Test public void newerGenerationRejectsEvenAnAlreadyCompletedFrame() {
         TaskGate gate = new TaskGate();
         long generation = gate.begin();

@@ -145,19 +145,15 @@ public final class ScreenControllerFrameTest {
                 }, timeout -> {
                     isolationEvents.add("isolate");
                     return () -> isolationEvents.add("restore");
+                }, millis -> {
+                    clock.now += millis;
+                    // Longer than the old 1.2s timeout, still inside the bounded 3s wait.
+                    if (clock.now >= 1_300L) {
+                        window.pkg = SAFE_PACKAGE;
+                        window.sequence++;
+                    }
                 });
         controller.beginTask(new CancelToken());
-
-        Thread changer = new Thread(() -> {
-            try {
-                Thread.sleep(120L);
-                window.pkg = SAFE_PACKAGE;
-                window.sequence++;
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-            }
-        });
-        changer.start();
 
         try {
             ScreenController.Observation observation = controller.observe();
@@ -165,17 +161,31 @@ public final class ScreenControllerFrameTest {
             assertEquals(SAFE_PACKAGE, observation.getPackageName());
             fail("the missing bridge must still stop before a real capture");
         } catch (IllegalStateException expected) {
-            // The recognizer wait is over; the unchanged bridge failure is irrelevant here.
-        }
-        try {
-            changer.join(2_000L);
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            fail("interrupted");
+            assertFalse("the recognizer must have released before bridge capture",
+                    expected.getMessage().contains("语音识别窗口"));
         }
         assertTrue(reads.size() >= 2);
         assertEquals("package", reads.get(0));
         assertEquals("[isolate, restore]", isolationEvents.toString());
+    }
+
+    @Test public void stuckRecognizerFailsClosedAtTheBoundedFakeDeadline() {
+        FakeClock clock = new FakeClock();
+        FakeWindow window = new FakeWindow();
+        window.pkg = "com.peasun.aispeech";
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), clock, window, null,
+                millis -> clock.now += millis);
+        controller.beginTask(new CancelToken());
+
+        try {
+            controller.observe();
+            fail("a stuck recognizer must never be captured as the target window");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("语音识别窗口"));
+        }
+        assertTrue("fake clock proves the wait is bounded", clock.now >= 3_000L);
+        assertTrue("bounded wait does not become an unbounded sleep", clock.now <= 3_100L);
     }
 
     @Test public void releaseImageKeepsBindingButDropsPixelsAndReuse() {

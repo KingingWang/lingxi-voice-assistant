@@ -5,6 +5,33 @@ import app.lingxi.assistant.screen.VideoProfile;
 
 /** Synthetic-only adapter. It is never referenced by production Android code. */
 final class FakeVideoProfile implements VideoProfile {
+    private final boolean deterministicOuterLoop;
+    private final boolean revealEarlierResults;
+    private final boolean resultTargetEvidence;
+
+    FakeVideoProfile() {
+        this(false);
+    }
+
+    FakeVideoProfile(boolean deterministicOuterLoop) {
+        this(deterministicOuterLoop, false);
+    }
+
+    FakeVideoProfile(boolean deterministicOuterLoop, boolean revealEarlierResults) {
+        this(deterministicOuterLoop, revealEarlierResults, true);
+    }
+
+    FakeVideoProfile(boolean deterministicOuterLoop, boolean revealEarlierResults,
+                     boolean resultTargetEvidence) {
+        this.deterministicOuterLoop = deterministicOuterLoop;
+        this.revealEarlierResults = revealEarlierResults;
+        this.resultTargetEvidence = resultTargetEvidence;
+    }
+
+    @Override public boolean allowsDeterministicOuterLoop() {
+        return deterministicOuterLoop;
+    }
+
     @Override public boolean supports(String packageName) {
         return "test.video".equals(packageName);
     }
@@ -14,7 +41,11 @@ final class FakeVideoProfile implements VideoProfile {
     }
 
     @Override public boolean isVerifiedHomePage(ScreenFacts facts) {
-        return facts.page() == ScreenFacts.Page.UNKNOWN && hasLabel(facts, "影视首页");
+        return hasLabel(facts, "影视首页");
+    }
+
+    @Override public boolean isDismissibleNotice(ScreenFacts facts) {
+        return hasLabel(facts, "测试公告可关闭");
     }
 
     @Override public boolean isVerifiedDetailPage(ScreenFacts facts) {
@@ -53,6 +84,28 @@ final class FakeVideoProfile implements VideoProfile {
         return preview;
     }
 
+    @Override public ScreenFacts.Candidate resultsScroll(ScreenFacts facts) {
+        for (ScreenFacts.Candidate candidate : facts.candidates()) {
+            if (candidate.nodeId() == 99) return candidate;
+        }
+        return null;
+    }
+
+    @Override public boolean shouldRevealEarlierResults(ScreenFacts facts) {
+        return revealEarlierResults && resultsScroll(facts) != null;
+    }
+
+    @Override public ScreenFacts.Candidate firstEpisode(ScreenFacts facts) {
+        ScreenFacts.Candidate episode = null;
+        for (ScreenFacts.Candidate candidate : facts.candidates()) {
+            if (!candidate.clickable() || !candidate.enabled() || !candidate.visible()
+                    || !candidate.text().matches("第0*1集")) continue;
+            if (episode != null) return null;
+            episode = candidate;
+        }
+        return episode;
+    }
+
     @Override public PlaybackEvidence playbackEvidence(ScreenFacts facts) {
         if (hasLabel(facts, "缓冲") || hasLabel(facts, "播放失败")) return PlaybackEvidence.NO;
         return isVerifiedFullscreen(facts) && hasLabel(facts, "播放中")
@@ -61,6 +114,9 @@ final class FakeVideoProfile implements VideoProfile {
 
     @Override public TargetEvidence targetEvidence(
             ScreenFacts facts, String targetTitle, String contentType) {
+        if (!resultTargetEvidence && facts.page() == ScreenFacts.Page.SEARCH_RESULTS) {
+            return TargetEvidence.UNKNOWN;
+        }
         for (ScreenFacts.Candidate candidate : facts.candidates()) {
             if (GoalSpec.sameTitle(candidate.text(), targetTitle)
                     && contentType.equals(candidate.contentType())) return TargetEvidence.YES;

@@ -59,16 +59,16 @@ final class FrameSlot<T> {
             preview = pending != null;
         }
         if (preview) {
-            await(endNs);
+            await(endNs, true);
             if (hasFrame() && fresh.getAsBoolean()) return consume();
             discard();
         }
         start();
-        await(endNs);
+        await(endNs, false);
         return consume();
     }
 
-    private void await(long endNs) {
+    private void await(long endNs, boolean speculative) {
         FutureTask<Void> future;
         synchronized (this) {
             checkOwner();
@@ -87,6 +87,11 @@ final class FrameSlot<T> {
         } catch (ExecutionException e) {
             checkOwner();
             if (e.getCause() instanceof Error) throw (Error) e.getCause();
+            if (!speculative && e.getCause() instanceof RuntimeException) {
+                // Only a failed ASR preview is optional. A requested frame must preserve
+                // revocation, sensitive-page and transition failures for the safety layer.
+                throw (RuntimeException) e.getCause();
+            }
             // A failed speculative capture may be retried once when text arrives.
         }
     }
