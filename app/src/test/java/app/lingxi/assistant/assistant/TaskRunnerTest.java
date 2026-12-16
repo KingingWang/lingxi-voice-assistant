@@ -462,4 +462,57 @@ public class TaskRunnerTest {
             }
         }
     }
+
+    @Test public void historySourceDistinguishesAnswersInfoReceiptsAndUnrepeatableTasks() {
+        Device device = new Device(true);
+        assertEquals(app.lingxi.assistant.config.ConversationHistory.Source.NOT_REPEATABLE,
+                device.task.historySource());
+
+        device.task.result(TaskSession.Effect.INFO, "明天小雨，8到15度。");
+        assertEquals(app.lingxi.assistant.config.ConversationHistory.Source.LOCAL_INFO,
+                device.task.historySource());
+
+        device.task.result(TaskSession.Effect.SENT, "指令已发送给夏杰，执行结果未核实。");
+        assertEquals(app.lingxi.assistant.config.ConversationHistory.Source.ACTION_RECEIPT,
+                device.task.historySource());
+
+        device.task.completed = true;
+        assertEquals(app.lingxi.assistant.config.ConversationHistory.Source.ANSWER,
+                device.task.historySource());
+
+        device.task.effect = TaskSession.Effect.REJECTED;
+        assertEquals(app.lingxi.assistant.config.ConversationHistory.Source.NOT_REPEATABLE,
+                device.task.historySource());
+
+        device.task.effect = TaskSession.Effect.SENT;
+        device.task.token.cancel();
+        assertEquals(app.lingxi.assistant.config.ConversationHistory.Source.NOT_REPEATABLE,
+                device.task.historySource());
+    }
+
+    @Test public void modelHistoryNeverCarriesTheLocalReadBackSource() {
+        ConversationHistory history = new ConversationHistory();
+        history.add("用户", "助手", ConversationHistory.Source.LOCAL_INFO);
+        List<Map<String, Object>> messages = Messages.initial(
+                "{{SHARJECK_CAPABILITIES}} {{INSTALLED_APPS}} {{MEMORY}}",
+                "规则", () -> "日历", "", history.snapshot(), "再来");
+        String serialized = Json.write(messages);
+        assertEquals(Messages.text("user", "用户"), messages.get(1));
+        assertEquals(Messages.text("assistant", "助手"), messages.get(2));
+        assertEquals(Messages.text("user", "再来"), messages.get(3));
+        assertFalse(serialized.contains("LOCAL_INFO"));
+        assertFalse(serialized.contains("source"));
+    }
+
+    @Test public void eighthModelTurnNeverExecutesAnUnreviewedSideEffect() {
+        Device device = new Device(true);
+        device.repeat = true;
+        device.response = call("screen_key", "key", "enter");
+
+        String reply = device.run("帮我找到这部电视剧然后全屏");
+
+        assertEquals(8, device.requests);
+        assertEquals(7, device.actions);
+        assertTrue(reply.contains("没能确认"));
+    }
 }

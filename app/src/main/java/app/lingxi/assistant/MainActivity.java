@@ -207,6 +207,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showHome() {
+        settingsView.closeFeedbackPreview();
         homeScreen.setVisibility(View.VISIBLE);
         diagnosticsView.setVisibility(View.GONE);
         settingsView.setVisibility(View.GONE);
@@ -221,6 +222,9 @@ public final class MainActivity extends Activity {
     }
 
     private void show(View screen) {
+        if (screen != settingsView) {
+            settingsView.closeFeedbackPreview();
+        }
         View focused = getCurrentFocus();
         if (focused == trySpeechButton || focused == diagnosticsButton
                 || focused == settingsButton) {

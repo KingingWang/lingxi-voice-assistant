@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">灵犀 AI 助手</string>
     <string name="notification_channel">灵犀语音服务</string>
+    <string name="feedback_size_format">字幕大小：%1$s</string>
+    <string name="feedback_position_format">字幕位置：%1$s</string>
+    <string name="feedback_duration_format">阅读时间：%1$s</string>
 </resources>

@@ -20,13 +20,19 @@ import java.util.concurrent.TimeUnit;
 import app.lingxi.assistant.config.AppSettings;
 import app.lingxi.assistant.config.ConversationHistory;
 import app.lingxi.assistant.config.MemoryStore;
+import app.lingxi.assistant.feedback.FeedbackEvent;
+import app.lingxi.assistant.feedback.FeedbackPrivacy;
+import app.lingxi.assistant.feedback.FeedbackRuntime;
+import app.lingxi.assistant.feedback.FeedbackSink;
 import app.lingxi.assistant.info.InformationServices;
+import app.lingxi.assistant.info.WeatherResult;
 import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.llm.ChatResponse;
 import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.prompt.PromptAssets;
+import app.lingxi.assistant.safety.CommandSafety;
 import app.lingxi.assistant.screen.ScreenController;
 import app.lingxi.assistant.sharjeck.SharjeckClient;
 
@@ -50,16 +56,24 @@ public final class AssistantController {
     private final RemoteTools tools = new RemoteTools();
     private final InformationServices information;
     private final Map<String, String> directCommands;
+    private final FeedbackSink feedback;
     private String scope = "";
     private long lastTurn;
+    private long speechSequence;
+    private boolean repeatBlocked;
     private String template, capabilities;
     private TaskSession current;
     private AndroidPort port;
     private boolean closed;
 
     public AssistantController(Context context, StatusListener listener) {
+        this(context, listener, FeedbackSink.NONE);
+    }
+
+    public AssistantController(Context context, StatusListener listener, FeedbackSink feedback) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        this.feedback = feedback == null ? FeedbackSink.NONE : feedback;
         settings = new AppSettings(context);
         nativeClient = new SharjeckClient(context);
         information = new InformationServices(context);
@@ -97,13 +111,62 @@ public final class AssistantController {
             return;
         }
         TaskSession task = current;
+        String utterance = text.trim();
+        if (!IntentRouter.isCancel(utterance) && !CommandSafety.isBlocked(utterance)) {
+            IntentRouter.RepeatKind repeat = IntentRouter.repeatRequest(utterance);
+            if (repeat != null) {
+                handleRepeat(task, repeat);
+                return;
+            }
+        }
         task.budget = new TaskBudget(task.clock.getAsLong());
         AndroidPort device = port != null ? port : new AndroidPort(task);
         port = device;
         status(task, "正在处理");
+        feedback.emit(generation, FeedbackEvent.Type.PROCESSING, "");
         scheduleExpiry(task);
         task.reminder = scheduler.schedule(() -> remind(task), 5, TimeUnit.SECONDS);
-        task.worker = worker.submit(() -> run(task, device, text.trim()));
+        task.worker = worker.submit(() -> run(task, device, utterance));
+    }
+
+    /** Local read-back path: no model, tool, MCP, information request, action or history write. */
+    private void handleRepeat(TaskSession task, IntentRouter.RepeatKind kind) {
+        prepareHistory(task);
+        ConversationHistory.Turn latest = repeatBlocked ? null : history.latest();
+        String text;
+        if (latest == null || latest.source == ConversationHistory.Source.NOT_REPEATABLE) {
+            text = "刚才没有可以重复的回答。";
+        } else if (latest.source == ConversationHistory.Source.ACTION_RECEIPT) {
+            text = "刚才已经发出指令，结果还没有确认。";
+        } else {
+            text = FeedbackPrivacy.answer(latest.assistant);
+            if (text.isEmpty()) {
+                text = "刚才没有可以重复的回答。";
+            }
+        }
+        long speechId = ++speechSequence;
+        if (kind == IntentRouter.RepeatKind.REDISPLAY) {
+            if (FeedbackRuntime.canShowSubtitles()) {
+                feedback.emitSpeech(task.generation, FeedbackEvent.Type.REPEAT, text, speechId);
+            } else {
+                String notice = "现在不能显示字幕，您可以说再说一遍。";
+                nativeClient.speak(notice);
+                feedback.emitSpeech(task.generation, FeedbackEvent.Type.REPEAT, notice, speechId);
+            }
+        } else {
+            boolean delivered = nativeClient.speak(text);
+            feedback.emitSpeech(task.generation,
+                    delivered ? FeedbackEvent.Type.REPEAT
+                            : FeedbackEvent.Type.VOICE_UNAVAILABLE, text, speechId);
+        }
+        feedback.emit(task.generation, FeedbackEvent.Type.TASK_FINISHED, "");
+        terminate(false);
+    }
+
+    /** Family memory reset also invalidates the local read-back source. */
+    public synchronized void clearHistory() {
+        history.clear();
+        repeatBlocked = false;
     }
 
     public synchronized void finish(long generation) {
@@ -167,12 +230,23 @@ public final class AssistantController {
             return;
         }
         boolean delivered = reply.isEmpty() || nativeClient.speak(reply);
+        long speechId = ++speechSequence;
+        if (!reply.isEmpty()) {
+            feedback.emitSpeech(task.generation,
+                    delivered ? FeedbackEvent.Type.ANSWER
+                            : FeedbackEvent.Type.VOICE_UNAVAILABLE, reply, speechId);
+        }
         String historyReply = task.historyReply(reply);
         if (delivered && !historyReply.isEmpty()) {
             prepareHistory(task);
-            history.add(user, historyReply);
+            history.add(user, historyReply, task.historySource());
             lastTurn = task.clock.getAsLong();
+            repeatBlocked = false;
+        } else {
+            // The newest turn is not repeatable; never fall back to an older private reply.
+            repeatBlocked = true;
         }
+        feedback.emit(task.generation, FeedbackEvent.Type.TASK_FINISHED, "");
         status(task, delivered ? "正在等待唤醒" : "播报不可用，请检查语音服务");
         terminate(false);
     }
@@ -180,6 +254,7 @@ public final class AssistantController {
     private void prepareHistory(TaskSession task) {
         if (!scope.equals(task.settings.scope) || task.clock.getAsLong() - lastTurn >= 120_000L) {
             history.clear();
+            repeatBlocked = false;
             scope = task.settings.scope;
         }
     }
@@ -187,6 +262,7 @@ public final class AssistantController {
     private synchronized void remind(TaskSession task) {
         if (current == task && task.remaining() > 0 && task.effect == TaskSession.Effect.NONE) {
             nativeClient.speak("正在处理，请稍等。");
+            feedback.emit(task.generation, FeedbackEvent.Type.SLOW, "");
         }
     }
 
@@ -196,6 +272,8 @@ public final class AssistantController {
 
     private synchronized void expire(TaskSession task) {
         if (current != task || task.remaining() > 0) return;
+        repeatBlocked = true;
+        feedback.emit(task.generation, FeedbackEvent.Type.TIMEOUT, "");
         terminate(true);
         nativeClient.speak("这次操作时间太长，已经停止。");
         status(task, "操作超时，正在等待唤醒");
@@ -244,7 +322,12 @@ public final class AssistantController {
             synchronized (AssistantController.this) {
                 task.check();
                 if (client == null) closeScreen(); // Local fast path: discard the ASR preview now.
-                return nativeClient.execute(command);
+                boolean delivered = nativeClient.execute(command);
+                if (delivered) {
+                    feedback.emit(task.generation, FeedbackEvent.Type.NATIVE_SENT,
+                            "暂停".equals(command) ? "已发送暂停指令" : "指令已交给夏杰");
+                }
+                return delivered;
             }
         }
 
@@ -307,6 +390,10 @@ public final class AssistantController {
                 frames.close();
                 throw new IllegalStateException("capture unavailable");
             }
+            if (task.review && !task.reviewAnnounced) {
+                task.reviewAnnounced = true;
+                feedback.emit(task.generation, FeedbackEvent.Type.CHECK_SCREEN, "");
+            }
             long start = task.clock.getAsLong();
             try {
                 return frames.take(Math.min(7000L, task.remaining() - 1500L)).toMap();
@@ -332,46 +419,64 @@ public final class AssistantController {
         @Override public String act(ToolCall call) {
             if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
             task.check();
+            String result;
             switch (call.getName()) {
                 case "screen_key":
-                    return screen.key(call.argumentString("key"));
+                    result = screen.key(call.argumentString("key"));
+                    break;
                 case "screen_tap":
                     String id = call.argumentString("node_id");
-                    return id == null ? screen.tap(number(call, "x"), number(call, "y"))
+                    result = id == null ? screen.tap(number(call, "x"), number(call, "y"))
                             : screen.tapNode(id);
+                    break;
                 case "screen_swipe":
-                    return screen.swipe(number(call, "x1"), number(call, "y1"),
+                    result = screen.swipe(number(call, "x1"), number(call, "y1"),
                             number(call, "x2"), number(call, "y2"));
+                    break;
                 default:
                     throw new IllegalArgumentException("Unsupported action");
             }
+            return result;
         }
 
         @Override public String weather(String day) throws IOException {
             task.check();
+            feedback.emit(task.generation, FeedbackEvent.Type.QUERY_WEATHER, "");
             try {
-                String result = information.weather(day, task.token,
+                WeatherResult result = information.weatherResult(day, task.token,
                         Math.min(8_000L, task.remaining()));
                 Log.i(TAG, "direct weather source=" + information.lastWeatherSource()
-                        + "; resultChars=" + result.length());
-                return result;
+                        + "; resultChars=" + result.text().length());
+                feedback.emitWeather(task.generation, new FeedbackEvent.WeatherCard(
+                        result.dayLabel(), result.city(), result.condition(),
+                        result.hasTemperature(), result.lowText(), result.highText(),
+                        result.hasPrecipitation() ? result.precipitationPercent() : null));
+                return result.text();
             } catch (IOException error) {
                 Log.w(TAG, "direct weather unavailable: " + error.getClass().getSimpleName());
+                feedback.emit(task.generation, FeedbackEvent.Type.QUERY_DONE, "");
                 throw error;
             }
         }
 
         @Override public String news(String category) throws IOException {
             task.check();
+            feedback.emit(task.generation, FeedbackEvent.Type.QUERY_NEWS, "");
             try {
                 String result = information.news(category, task.token,
                         Math.min(6_000L, task.remaining()));
                 Log.i(TAG, "direct news resultChars=" + result.length());
+                feedback.emit(task.generation, FeedbackEvent.Type.QUERY_DONE, "");
                 return result;
             } catch (IOException error) {
                 Log.w(TAG, "direct news unavailable: " + error.getClass().getSimpleName());
+                feedback.emit(task.generation, FeedbackEvent.Type.QUERY_DONE, "");
                 throw error;
             }
+        }
+
+        @Override public void progress(FeedbackEvent.Type type, String payload) {
+            feedback.emit(task.generation, type, payload);
         }
 
         private double number(ToolCall call, String name) {

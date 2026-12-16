@@ -17,6 +17,17 @@ import app.lingxi.assistant.safety.CommandSafety;
 final class IntentRouter {
     private IntentRouter() { }
 
+    /** Read-only local intents. Matching is whole-utterance only; nothing here re-executes. */
+    enum RepeatKind { REPEAT_SPEECH, REDISPLAY }
+
+    private static final String[] REPEAT_SPEECH_TERMS = {
+            "再说一遍", "再念一遍", "刚才说什么", "我没听清"
+    };
+
+    private static final String[] REDISPLAY_TERMS = {
+            "刚才那个再显示一下", "再显示一下", "再看一下刚才的回答"
+    };
+
     private static final String[] CONNECTIVITY_TERMS = {
             "wifi", "wlan", "无线网络", "蓝牙", "断网", "上网", "网络设置"
     };
@@ -168,6 +179,26 @@ final class IntentRouter {
             }
         }
         return false;
+    }
+
+    /**
+     * Strict read-back matcher. A negation, compound marker or extra wording keeps the
+     * utterance on its normal route; "再来一遍" is a new action and is deliberately absent.
+     */
+    static RepeatKind repeatRequest(String text) {
+        String normalized = CommandSafety.normalize(text);
+        if (normalized.isEmpty() || containsAny(normalized, NEGATION_TERMS)
+                || containsAny(normalized, COMPOUND_TERMS)) {
+            return null;
+        }
+        String core = stripPolite(normalized);
+        for (String term : REPEAT_SPEECH_TERMS) {
+            if (core.equals(term)) return RepeatKind.REPEAT_SPEECH;
+        }
+        for (String term : REDISPLAY_TERMS) {
+            if (core.equals(term)) return RepeatKind.REDISPLAY;
+        }
+        return null;
     }
 
     /**

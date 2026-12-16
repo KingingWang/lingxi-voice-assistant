@@ -11,20 +11,22 @@ import java.util.function.LongSupplier;
 import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.util.Json;
 
-/** Open-Meteo first, wttr.in second; results are short Chinese text cached in memory. */
+/**
+ * Open-Meteo first, wttr.in second; every query returns one immutable {@link WeatherResult}
+ * cached in memory. The same object feeds the model/tool text and the family-facing card, so
+ * the two can never disagree.
+ */
 public final class WeatherService {
     static final long CACHE_MS = TimeUnit.MINUTES.toMillis(15);
     private static final String OPEN_METEO = "https://api.open-meteo.com/v1/forecast";
     private static final String WTTR = "https://wttr.in/";
 
     private static final class Cached {
-        final String text;
-        final String source;
+        final WeatherResult result;
         final long expires;
 
-        Cached(String text, String source, long expires) {
-            this.text = text;
-            this.source = source;
+        Cached(WeatherResult result, long expires) {
+            this.result = result;
             this.expires = expires;
         }
     }
@@ -39,51 +41,58 @@ public final class WeatherService {
         this.clock = clock;
     }
 
-    public String query(LocationResolver.GeoPoint point, String day,
-                        CancelToken token, long timeoutMs) throws IOException {
+    public WeatherResult query(LocationResolver.GeoPoint point, String day,
+                               CancelToken token, long timeoutMs) throws IOException {
         int index = dayIndex(day);
         String key = (point == null ? "ip" : point.latitude + "," + point.longitude) + "|" + index;
         long now = clock.getAsLong();
         synchronized (cache) {
             Cached cached = cache.get(key);
             if (cached != null && now < cached.expires) {
-                lastSource = cached.source;
-                return cached.text;
+                lastSource = cached.result.source();
+                return cached.result;
             }
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
-        String text;
+        WeatherResult result;
         String source;
         if (point == null) {
-            text = queryWttr(null, index, token, remaining(deadline));
+            result = queryWttr(null, index, token, remaining(deadline));
             source = "wttr-ip";
         } else {
             try {
-                text = queryOpenMeteo(point, index, token, remaining(deadline));
+                result = queryOpenMeteo(point, index, token, remaining(deadline));
                 source = "open-meteo";
             } catch (IOException openMeteoFailure) {
                 if (token != null) token.check();
-                text = queryWttr(point, index, token, remaining(deadline));
+                result = queryWttr(point, index, token, remaining(deadline));
                 source = "wttr-coordinates";
             }
         }
+        result = result.withSource(source);
         lastSource = source;
         synchronized (cache) {
-            cache.put(key, new Cached(text, source, clock.getAsLong() + CACHE_MS));
+            cache.put(key, new Cached(result, clock.getAsLong() + CACHE_MS));
             if (cache.size() > 12) {
                 String oldest = cache.keySet().iterator().next();
                 cache.remove(oldest);
             }
         }
-        return text;
+        return result;
     }
 
     String lastSource() {
         return lastSource;
     }
 
-    private String queryOpenMeteo(LocationResolver.GeoPoint point, int index,
-                                  CancelToken token, long timeoutMs) throws IOException {
+    /** Text-only adapter kept for existing callers; display fields come from the same parse. */
+    public String queryText(LocationResolver.GeoPoint point, String day,
+                            CancelToken token, long timeoutMs) throws IOException {
+        return query(point, day, token, timeoutMs).text();
+    }
+
+    private WeatherResult queryOpenMeteo(LocationResolver.GeoPoint point, int index,
+                                         CancelToken token, long timeoutMs) throws IOException {
         String url = OPEN_METEO + "?latitude=" + coordinate(point.latitude)
                 + "&longitude=" + coordinate(point.longitude)
                 + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
@@ -91,19 +100,25 @@ public final class WeatherService {
                 + "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
                 + "precipitation_probability_max"
                 + "&timezone=auto&forecast_days=3";
-        return parseOpenMeteo(fetcher.get(url, token, timeoutMs), point.city, index);
+        return parseOpenMeteo(fetcher.get(url, token, timeoutMs), point.city, index,
+                clock.getAsLong(), "open-meteo");
     }
 
-    private String queryWttr(LocationResolver.GeoPoint point, int index,
-                             CancelToken token, long timeoutMs) throws IOException {
+    private WeatherResult queryWttr(LocationResolver.GeoPoint point, int index,
+                                    CancelToken token, long timeoutMs) throws IOException {
         String location = point == null ? "" : coordinate(point.latitude) + ","
                 + coordinate(point.longitude);
         String url = WTTR + location + "?format=j1&lang=zh";
         return parseWttr(fetcher.get(url, token, timeoutMs), point == null ? "" : point.city,
-                index);
+                index, clock.getAsLong(), "wttr-coordinates");
     }
 
-    static String parseOpenMeteo(String body, String city, int index) throws IOException {
+    static WeatherResult parseOpenMeteo(String body, String city, int index) throws IOException {
+        return parseOpenMeteo(body, city, index, 0L, "");
+    }
+
+    static WeatherResult parseOpenMeteo(String body, String city, int index,
+                                        long dataTimeMs, String source) throws IOException {
         Map<String, Object> root = object(body);
         Map<String, Object> daily = object(root.get("daily"));
         List<Object> codes = list(daily.get("weather_code"));
@@ -113,12 +128,16 @@ public final class WeatherService {
         if (index >= codes.size() || index >= highs.size() || index >= lows.size()) {
             throw new IOException("weather provider returned no forecast for the requested day");
         }
+        Double high = optionalNumber(highs.get(index));
+        Double low = optionalNumber(lows.get(index));
+        Double precipitation = index < rain.size() ? optionalNumber(rain.get(index)) : null;
+        String condition = wmo(number(codes.get(index)));
         StringBuilder text = new StringBuilder(prefix(city, index))
-                .append(wmo(number(codes.get(index))))
-                .append("，最高").append(temperature(number(highs.get(index))))
-                .append("℃，最低").append(temperature(number(lows.get(index)))).append('℃');
-        if (index < rain.size() && rain.get(index) != null) {
-            text.append("，降水概率").append(integer(number(rain.get(index)))).append('%');
+                .append(condition)
+                .append("，最高").append(WeatherResult.formatTemperature(number(highs.get(index))))
+                .append("℃，最低").append(WeatherResult.formatTemperature(number(lows.get(index)))).append('℃');
+        if (precipitation != null) {
+            text.append("，降水概率").append(integer(precipitation)).append('%');
         }
         if (index == 0) {
             Object currentValue = root.get("current");
@@ -133,10 +152,16 @@ public final class WeatherService {
                 }
             }
         }
-        return text.append('。').toString();
+        return WeatherResult.create(text.append('。').toString(), index, city, condition,
+                low, high, precipitation, dataTimeMs, source);
     }
 
-    static String parseWttr(String body, String city, int index) throws IOException {
+    static WeatherResult parseWttr(String body, String city, int index) throws IOException {
+        return parseWttr(body, city, index, 0L, "");
+    }
+
+    static WeatherResult parseWttr(String body, String city, int index,
+                                   long dataTimeMs, String source) throws IOException {
         Map<String, Object> root = object(body);
         String place = city;
         List<Object> areas = list(root.get("nearest_area"));
@@ -153,6 +178,8 @@ public final class WeatherService {
         List<Object> hourly = list(day.get("hourly"));
         Map<?, ?> noon = hourly.isEmpty() ? null : map(hourly.get(Math.min(4, hourly.size() - 1)));
         String condition = noon == null ? "天气未知" : wttrCondition(noon);
+        Double high = optionalNumber(day.get("maxtempC"));
+        Double low = optionalNumber(day.get("mintempC"));
         StringBuilder text = new StringBuilder(prefix(place, index)).append(condition)
                 .append("，最高").append(integer(number(day.get("maxtempC"))))
                 .append("℃，最低").append(integer(number(day.get("mintempC")))).append('℃');
@@ -166,7 +193,8 @@ public final class WeatherService {
                         .append('%');
             }
         }
-        return text.append('。').toString();
+        return WeatherResult.create(text.append('。').toString(), index, place, condition,
+                low, high, null, dataTimeMs, source);
     }
 
     private static String prefix(String city, int index) {
@@ -248,13 +276,16 @@ public final class WeatherService {
     }
 
     private static String temperature(double value) {
-        return Math.abs(value - Math.rint(value)) < 0.05
-                ? Long.toString(Math.round(value))
-                : String.format(Locale.US, "%.1f", value);
+        return WeatherResult.formatTemperature(value);
     }
 
     private static String integer(double value) {
         return Long.toString(Math.round(value));
+    }
+
+    /** Null means the provider omitted the field; other junk fails the query like before. */
+    private static Double optionalNumber(Object value) throws IOException {
+        return value == null ? null : number(value);
     }
 
     static String wmo(double code) {

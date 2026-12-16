@@ -6,18 +6,25 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.Gravity;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import app.lingxi.assistant.config.AppSettings;
 import app.lingxi.assistant.config.MemoryStore;
+import app.lingxi.assistant.feedback.FeedbackRuntime;
+import app.lingxi.assistant.feedback.FeedbackSettings;
+import app.lingxi.assistant.feedback.FeedbackView;
+import app.lingxi.assistant.feedback.SubtitlePolicy;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.mcp.McpConfig;
 import app.lingxi.assistant.util.Json;
+import app.lingxi.assistant.wake.WakeService;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -41,6 +48,7 @@ public final class SettingsView extends ScrollView {
     private static final int MAX_FAVORITES = 3;
     private static final int MAX_MCP_ENDPOINTS = 3;
     private static final long VALIDATE_TIMEOUT_MS = 15_000L;
+    private static final String FEEDBACK_PREVIEW_TEXT = "今天晴，适合出门走走。";
 
     private final AppSettings settings;
     private MemoryStore memoryStore;
@@ -53,6 +61,16 @@ public final class SettingsView extends ScrollView {
     private final Button clearKeyButton;
     private final Button validateButton;
     private final CheckBox screenEnabledBox;
+    private final CheckBox feedbackEnabledBox;
+    private final CheckBox feedbackStatusBox;
+    private final CheckBox feedbackSubtitlesBox;
+    private final CheckBox feedbackEchoBox;
+    private final Button feedbackSizeButton;
+    private final Button feedbackPositionButton;
+    private final Button feedbackDurationButton;
+    private final Button feedbackPreviewButton;
+    private final Button feedbackSaveButton;
+    private final FrameLayout feedbackPreviewContainer;
     private final EditText[] favoriteAlias = new EditText[MAX_FAVORITES];
     private final EditText[] favoriteCommand = new EditText[MAX_FAVORITES];
     private final EditText[] mcpName = new EditText[MAX_MCP_ENDPOINTS];
@@ -65,6 +83,10 @@ public final class SettingsView extends ScrollView {
     private final Button saveButton;
 
     private boolean clearKeyRequested;
+    private String feedbackSize = FeedbackSettings.SIZE_STANDARD;
+    private String feedbackPosition = FeedbackSettings.POSITION_BOTTOM;
+    private String feedbackDuration = FeedbackSettings.DURATION_STANDARD;
+    private Runnable feedbackPreviewHide;
 
     public SettingsView(Context context) {
         super(context);
@@ -123,6 +145,51 @@ public final class SettingsView extends ScrollView {
         accessibilityButton.setOnClickListener(v ->
                 context.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         content.addView(accessibilityButton, TvUi.fillMargin(context, 8));
+
+        content.addView(TvUi.section(context, "语音反馈"));
+        feedbackEnabledBox = feedbackCheckBox(context,
+                "在其他应用上方显示语音反馈（默认关闭）");
+        content.addView(feedbackEnabledBox, TvUi.fillMargin(context, 8));
+        feedbackStatusBox = feedbackCheckBox(context, "显示正在听和处理进度");
+        content.addView(feedbackStatusBox, TvUi.fillMargin(context, 8));
+        feedbackSubtitlesBox = feedbackCheckBox(context, "显示回答字幕和信息卡片");
+        content.addView(feedbackSubtitlesBox, TvUi.fillMargin(context, 8));
+        feedbackEchoBox = feedbackCheckBox(context, "显示我刚说的话（同屋的人也能看到）");
+        content.addView(feedbackEchoBox, TvUi.fillMargin(context, 8));
+        LinearLayout feedbackOptions = TvUi.row(context);
+        feedbackSizeButton = TvUi.button(context, "");
+        feedbackSizeButton.setOnClickListener(v -> cycleFeedbackSize());
+        feedbackOptions.addView(feedbackSizeButton, TvUi.weighted(1f));
+        feedbackPositionButton = TvUi.button(context, "");
+        feedbackPositionButton.setOnClickListener(v -> cycleFeedbackPosition());
+        LinearLayout.LayoutParams positionParams = TvUi.weighted(1f);
+        positionParams.leftMargin = TvUi.dp(context, 8);
+        feedbackOptions.addView(feedbackPositionButton, positionParams);
+        feedbackDurationButton = TvUi.button(context, "");
+        feedbackDurationButton.setOnClickListener(v -> cycleFeedbackDuration());
+        LinearLayout.LayoutParams durationParams = TvUi.weighted(1f);
+        durationParams.leftMargin = TvUi.dp(context, 8);
+        feedbackOptions.addView(feedbackDurationButton, durationParams);
+        content.addView(feedbackOptions, TvUi.fillMargin(context, 8));
+        content.addView(TvUi.text(context,
+                "只显示提示和字幕，不会因此向模型发送屏幕。跨应用显示需要启用灵犀无障碍服务；"
+                        + "不开启也能说话。", 16f, TvUi.COLOR_MUTED),
+                TvUi.fillMargin(context, 8));
+        feedbackPreviewContainer = new FrameLayout(context);
+        feedbackPreviewContainer.setVisibility(GONE);
+        feedbackPreviewContainer.setBackgroundColor(TvUi.COLOR_BG);
+        content.addView(feedbackPreviewContainer, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, TvUi.dp(context, 180)));
+        LinearLayout feedbackActions = TvUi.row(context);
+        feedbackPreviewButton = TvUi.button(context, "预览字幕效果");
+        feedbackPreviewButton.setOnClickListener(v -> previewFeedback());
+        feedbackActions.addView(feedbackPreviewButton, TvUi.weighted(1f));
+        feedbackSaveButton = TvUi.button(context, "保存语音反馈");
+        feedbackSaveButton.setOnClickListener(v -> saveFeedback());
+        LinearLayout.LayoutParams feedbackSaveParams = TvUi.weighted(1f);
+        feedbackSaveParams.leftMargin = TvUi.dp(context, 8);
+        feedbackActions.addView(feedbackSaveButton, feedbackSaveParams);
+        content.addView(feedbackActions, TvUi.fillMargin(context, 16));
 
         content.addView(TvUi.section(context, "常用说法（最多 " + MAX_FAVORITES + " 条）"));
         content.addView(TvUi.text(context,
@@ -201,6 +268,7 @@ public final class SettingsView extends ScrollView {
                 ? "API Key" : "API Key（已保存，留空表示不修改）");
         clearKeyRequested = false;
         screenEnabledBox.setChecked(settings.isScreenEnabled());
+        refreshFeedback();
         Map<String, String> favorites = settings.getFavorites();
         int index = 0;
         for (Map.Entry<String, String> entry : favorites.entrySet()) {
@@ -224,6 +292,124 @@ public final class SettingsView extends ScrollView {
 
     public void focusFirst() {
         baseUrlInput.requestFocus();
+    }
+
+    private CheckBox feedbackCheckBox(Context context, String label) {
+        CheckBox box = new CheckBox(context);
+        box.setText(label);
+        box.setTextSize(18f);
+        box.setTextColor(TvUi.COLOR_TEXT);
+        box.setFocusable(true);
+        return box;
+    }
+
+    private void refreshFeedback() {
+        FeedbackSettings feedback = settings.getFeedbackSettings();
+        feedbackEnabledBox.setChecked(feedback.enabled);
+        feedbackStatusBox.setChecked(feedback.status);
+        feedbackSubtitlesBox.setChecked(feedback.subtitles);
+        feedbackEchoBox.setChecked(feedback.echo);
+        feedbackSize = feedback.size;
+        feedbackPosition = feedback.position;
+        feedbackDuration = feedback.duration;
+        updateFeedbackOptionLabels();
+    }
+
+    private FeedbackSettings draftFeedback() {
+        return new FeedbackSettings(feedbackEnabledBox.isChecked(),
+                feedbackStatusBox.isChecked(), feedbackSubtitlesBox.isChecked(),
+                feedbackEchoBox.isChecked(), feedbackSize, feedbackPosition, feedbackDuration);
+    }
+
+    private void cycleFeedbackSize() {
+        feedbackSize = FeedbackSettings.SIZE_STANDARD.equals(feedbackSize)
+                ? FeedbackSettings.SIZE_LARGE
+                : FeedbackSettings.SIZE_LARGE.equals(feedbackSize)
+                ? FeedbackSettings.SIZE_XLARGE : FeedbackSettings.SIZE_STANDARD;
+        updateFeedbackOptionLabels();
+    }
+
+    private void cycleFeedbackPosition() {
+        feedbackPosition = FeedbackSettings.POSITION_BOTTOM.equals(feedbackPosition)
+                ? FeedbackSettings.POSITION_TOP : FeedbackSettings.POSITION_BOTTOM;
+        updateFeedbackOptionLabels();
+    }
+
+    private void cycleFeedbackDuration() {
+        feedbackDuration = FeedbackSettings.DURATION_STANDARD.equals(feedbackDuration)
+                ? FeedbackSettings.DURATION_EXTENDED : FeedbackSettings.DURATION_STANDARD;
+        updateFeedbackOptionLabels();
+    }
+
+    private void updateFeedbackOptionLabels() {
+        feedbackSizeButton.setText(getContext().getString(
+                app.lingxi.assistant.R.string.feedback_size_format, sizeLabel(feedbackSize)));
+        feedbackPositionButton.setText(getContext().getString(
+                app.lingxi.assistant.R.string.feedback_position_format,
+                FeedbackSettings.POSITION_TOP.equals(feedbackPosition) ? "顶部" : "底部"));
+        feedbackDurationButton.setText(getContext().getString(
+                app.lingxi.assistant.R.string.feedback_duration_format,
+                FeedbackSettings.DURATION_EXTENDED.equals(feedbackDuration) ? "延长" : "标准"));
+    }
+
+    private static String sizeLabel(String size) {
+        if (FeedbackSettings.SIZE_XLARGE.equals(size)) return "特大";
+        if (FeedbackSettings.SIZE_LARGE.equals(size)) return "大字";
+        return "标准";
+    }
+
+    private void previewFeedback() {
+        FeedbackSettings draft = draftFeedback();
+        FeedbackView preview = new FeedbackView(getContext());
+        preview.renderSubtitle(FEEDBACK_PREVIEW_TEXT, "预览", draft.subtitleSp());
+        closeFeedbackPreview();
+        feedbackPreviewContainer.removeAllViews();
+        FrameLayout.LayoutParams previewParams = new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
+                draft.isTop() ? Gravity.TOP | Gravity.CENTER_HORIZONTAL
+                        : Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        feedbackPreviewContainer.addView(preview, previewParams);
+        feedbackPreviewContainer.setVisibility(VISIBLE);
+        feedbackPreviewHide = this::closeFeedbackPreview;
+        mainHandler.postDelayed(feedbackPreviewHide,
+                SubtitlePolicy.pageDuration(FEEDBACK_PREVIEW_TEXT, true, draft.isExtended()));
+        status("预览按未保存的位置和阅读时间显示；不会调用模型、语音或屏幕工具。",
+                TvUi.COLOR_MUTED);
+    }
+
+    private void saveFeedback() {
+        final FeedbackSettings draft = draftFeedback();
+        feedbackSaveButton.setEnabled(false);
+        status("正在保存语音反馈…", TvUi.COLOR_MUTED);
+        new Thread(() -> {
+            final boolean saved = settings.saveFeedback(draft);
+            mainHandler.post(() -> {
+                feedbackSaveButton.setEnabled(true);
+                if (!saved) {
+                    refreshFeedback();
+                    status("没有保存，请再试一次。", TvUi.COLOR_DANGER);
+                    return;
+                }
+                FeedbackRuntime.settingsChanged();
+                status("语音反馈已保存。", TvUi.COLOR_OK);
+                refreshFeedback();
+            });
+        }, "lingxi-feedback-save").start();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        closeFeedbackPreview();
+        super.onDetachedFromWindow();
+    }
+
+    /** Leaving the settings page immediately removes the in-page preview. */
+    public void closeFeedbackPreview() {
+        if (feedbackPreviewHide != null) {
+            mainHandler.removeCallbacks(feedbackPreviewHide);
+            feedbackPreviewHide = null;
+        }
+        feedbackPreviewContainer.removeAllViews();
+        feedbackPreviewContainer.setVisibility(GONE);
     }
 
     private void save() {
@@ -380,6 +566,7 @@ public final class SettingsView extends ScrollView {
                 .setNegativeButton("取消", null)
                 .setPositiveButton("清空", (d, w) -> {
                     memoryStore.clear();
+                    WakeService.clearConversationHistory();
                     rebuildMemoryList();
                     status("长期记忆已清空。", TvUi.COLOR_OK);
                 })

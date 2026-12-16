@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
+import app.lingxi.assistant.feedback.FeedbackRuntime;
+import app.lingxi.assistant.feedback.FeedbackWindowRegistry;
 import app.lingxi.assistant.screen.NodeIndex.Node;
 
 /** Reads visible nodes and re-resolves their live centers without any model-supplied shell text. */
@@ -62,6 +64,7 @@ public final class ScreenAccessibilityService extends AccessibilityService {
     @Override public void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        FeedbackRuntime.attach(this);
         Log.i(TAG, "screen accessibility connected");
     }
 
@@ -72,6 +75,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 || type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            if (FeedbackWindowRegistry.isFeedbackEvent(event.getPackageName(),
+                    event.getWindowId(), android.os.SystemClock.elapsedRealtime())) {
+                return;
+            }
             WINDOW_CHANGE_SEQUENCE.incrementAndGet();
         }
     }
@@ -80,11 +87,13 @@ public final class ScreenAccessibilityService extends AccessibilityService {
     }
 
     @Override public boolean onUnbind(android.content.Intent intent) {
+        FeedbackRuntime.detach(this);
         instance = null;
         return super.onUnbind(intent);
     }
 
     @Override public void onDestroy() {
+        FeedbackRuntime.detach(this);
         instance = null;
         super.onDestroy();
     }

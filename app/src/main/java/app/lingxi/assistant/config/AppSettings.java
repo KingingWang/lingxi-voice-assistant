@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
+import app.lingxi.assistant.feedback.FeedbackSettings;
 import app.lingxi.assistant.mcp.McpConfig;
 import app.lingxi.assistant.safety.CommandSafety;
 import app.lingxi.assistant.util.Json;
@@ -110,6 +111,26 @@ public final class AppSettings {
 
     public Map<String, String> getFavorites() {
         return snapshot().favorites;
+    }
+
+    /** Independent visual preferences; changing them never rotates model or memory scope. */
+    public FeedbackSettings getFeedbackSettings() {
+        return FeedbackSettings.from(preferences.getAll());
+    }
+
+    public boolean saveFeedback(FeedbackSettings feedback) {
+        if (feedback == null) {
+            return false;
+        }
+        return preferences.edit()
+                .putBoolean(FeedbackSettings.KEY_ENABLED, feedback.enabled)
+                .putBoolean(FeedbackSettings.KEY_STATUS, feedback.status)
+                .putBoolean(FeedbackSettings.KEY_SUBTITLES, feedback.subtitles)
+                .putBoolean(FeedbackSettings.KEY_ECHO, feedback.echo)
+                .putString(FeedbackSettings.KEY_SIZE, feedback.size)
+                .putString(FeedbackSettings.KEY_POSITION, feedback.position)
+                .putString(FeedbackSettings.KEY_DURATION, feedback.duration)
+                .commit();
     }
 
     public boolean save(String baseUrl, String apiKey, String model, String mcpJson,

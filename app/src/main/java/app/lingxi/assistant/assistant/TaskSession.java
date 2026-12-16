@@ -1,6 +1,7 @@
 package app.lingxi.assistant.assistant;
 
 import app.lingxi.assistant.config.AppSettings;
+import app.lingxi.assistant.config.ConversationHistory.Source;
 import app.lingxi.assistant.llm.CancelToken;
 
 import java.util.concurrent.Future;
@@ -19,6 +20,7 @@ final class TaskSession {
     volatile Effect effect = Effect.NONE;
     final boolean visual;
     boolean confirmationOnly, completed;
+    boolean review, reviewAnnounced;
     int nativeCalls;
     String search = "";
     private String toolSummary = "";
@@ -55,6 +57,17 @@ final class TaskSession {
 
     String informationSpeech() {
         return effect == Effect.INFO ? toolSummary : "";
+    }
+
+    /** Provenance for local read-back only; the model still sees plain user/assistant text. */
+    Source historySource() {
+        if (token.isCancelled() || effect == Effect.REJECTED || effect == Effect.UNKNOWN) {
+            return Source.NOT_REPEATABLE;
+        }
+        if (completed || effect == Effect.VERIFIED) return Source.ANSWER;
+        if (effect == Effect.INFO) return Source.LOCAL_INFO;
+        if (effect == Effect.SENT) return Source.ACTION_RECEIPT;
+        return Source.NOT_REPEATABLE;
     }
 
     static final class Expired extends RuntimeException { }

@@ -25,6 +25,8 @@ import android.util.Log;
 import app.lingxi.assistant.MainActivity;
 import app.lingxi.assistant.R;
 import app.lingxi.assistant.assistant.AssistantController;
+import app.lingxi.assistant.feedback.FeedbackEvent;
+import app.lingxi.assistant.feedback.FeedbackRuntime;
 
 import com.iflytek.far.device.IDeviceAccess;
 import com.iflytek.far.device.IEventListener;
@@ -49,6 +51,7 @@ public final class WakeService extends Service {
     private static volatile String status = "原厂唤醒尚未连接";
     private static volatile int wakeCount;
     private static volatile boolean wakeConnected;
+    private static volatile Runnable historyReset;
 
     private volatile boolean running;
     private Handler mainHandler;
@@ -106,13 +109,22 @@ public final class WakeService extends Service {
         return wakeConnected;
     }
 
+    /** Family memory reset also invalidates the short-term local read-back source. */
+    public static void clearConversationHistory() {
+        Runnable reset = historyReset;
+        if (reset != null) reset.run();
+    }
+
     @Override public void onCreate() {
         super.onCreate();
         createNotificationChannel();
         startForeground(NOTIFICATION_ID, buildNotification());
         acquireWakeLock();
         mainHandler = new Handler(Looper.getMainLooper());
-        assistantController = new AssistantController(this, this::updateStatus);
+        FeedbackRuntime.start(this);
+        assistantController = new AssistantController(this, this::updateStatus,
+                FeedbackRuntime.sink());
+        historyReset = assistantController::clearHistory;
         networkGuard = new NetworkGuard(this, mainHandler);
         networkGuard.start();
         running = true;
@@ -146,6 +158,8 @@ public final class WakeService extends Service {
         destroyRecognizer();
         stopWakePrompt();
         if (assistantController != null) assistantController.close();
+        historyReset = null;
+        FeedbackRuntime.stop();
         if (networkGuard != null) networkGuard.stop();
         if (stockHandler != null) {
             stockHandler.removeCallbacks(connectRunnable);
@@ -239,12 +253,16 @@ public final class WakeService extends Service {
         stopWakePrompt();
         long generation = assistantController.beginWake();
         recognitionGeneration = generation;
+        if (realWake) {
+            FeedbackRuntime.begin(generation);
+            FeedbackRuntime.sink().emit(generation, FeedbackEvent.Type.WAKING, "");
+        }
         // Sharjeck temporarily mutes media when listening starts. Start the acknowledgement
         // first, without delaying recognizer startup or the user's ability to speak over it.
         playWakePrompt();
         updateStatus("已唤醒，正在启动夏杰识别");
         asrRetries = 0;
-        if (startRecognition(generation, false)) {
+        if (startRecognition(generation, false, realWake)) {
             scheduleAsrTimeout(generation, false);
             if (realWake) assistantController.prefetch(generation);
         }
@@ -256,12 +274,16 @@ public final class WakeService extends Service {
      *
      * @return true when the recognizer was created and the session deadline should run
      */
-    private boolean startRecognition(long generation, boolean speechTest) {
+    private boolean startRecognition(long generation, boolean speechTest, boolean showFeedback) {
         try {
             recognizer = new SharjeckSpeechRecognizer(this,
                     new SharjeckSpeechRecognizer.Callback() {
                         @Override public void onReady() {
                             if (generation != recognitionGeneration) return;
+                            if (showFeedback) {
+                                FeedbackRuntime.sink().emit(generation,
+                                        FeedbackEvent.Type.READY, "");
+                            }
                             updateStatus(speechTest
                                     ? "试说：请说“今天真好”"
                                     : "请说话（提示音播放时也可以开口）");
@@ -272,6 +294,10 @@ public final class WakeService extends Service {
                             // track here makes the ding disappear whenever they answer early.
                             if (generation == recognitionGeneration && !speechTest) {
                                 Log.i(TAG, "speech started; wake prompt continues");
+                                if (showFeedback) {
+                                    FeedbackRuntime.sink().emit(generation,
+                                            FeedbackEvent.Type.LISTENING, "");
+                                }
                             }
                         }
 
@@ -288,11 +314,19 @@ public final class WakeService extends Service {
                                 return;
                             }
                             if (text.isEmpty()) {
+                                if (showFeedback) {
+                                    FeedbackRuntime.sink().emit(generation,
+                                            FeedbackEvent.Type.NO_SPEECH, "");
+                                }
                                 assistantController.recognitionFailed(generation);
                                 updateStatus("没有听清，正在监听：你好灵犀 / 灵犀灵犀");
                                 return;
                             }
                             Log.i(TAG, "ASR final text accepted; chars=" + text.length());
+                            if (showFeedback) {
+                                FeedbackRuntime.sink().emit(generation,
+                                        FeedbackEvent.Type.ECHO, text);
+                            }
                             updateStatus("已听到指令，正在处理");
                             assistantController.handleText(generation, text);
                         }
@@ -308,9 +342,13 @@ public final class WakeService extends Service {
                                 Log.i(TAG, "recognition error " + error
                                         + "; controlled retry " + asrRetries);
                                 if (!speechTest) {
+                                    if (showFeedback) {
+                                        FeedbackRuntime.sink().emit(generation,
+                                                FeedbackEvent.Type.ASR_RETRY, "");
+                                    }
                                     updateStatus("刚才没有听清，正在重新识别");
                                 }
-                                if (startRecognition(generation, speechTest)) {
+                                if (startRecognition(generation, speechTest, showFeedback)) {
                                     scheduleAsrTimeout(generation, speechTest);
                                 }
                                 return;
@@ -318,6 +356,10 @@ public final class WakeService extends Service {
                             if (speechTest) {
                                 updateStatus("试说失败：识别服务异常（错误码 " + error + "）");
                                 return;
+                            }
+                            if (showFeedback) {
+                                FeedbackRuntime.sink().emit(generation,
+                                        FeedbackEvent.Type.ASR_FAILED, "");
                             }
                             assistantController.recognitionFailed(generation);
                             updateStatus("没有听清，请再叫我一次");
@@ -330,6 +372,10 @@ public final class WakeService extends Service {
             if (speechTest) {
                 updateStatus("试说失败：无法启动识别服务");
             } else {
+                if (showFeedback) {
+                    FeedbackRuntime.sink().emit(generation,
+                            FeedbackEvent.Type.ASR_FAILED, "");
+                }
                 assistantController.recognitionFailed(generation);
                 updateStatus("无法启动夏杰识别，正在监听灵犀唤醒");
             }
@@ -351,7 +397,7 @@ public final class WakeService extends Service {
         recognitionDeadline = SystemClock.elapsedRealtime() + AsrPolicy.SESSION_TIMEOUT_MS;
         asrRetries = 0;
         updateStatus("试说：请说“今天真好”");
-        if (startRecognition(generation, true)) {
+        if (startRecognition(generation, true, false)) {
             scheduleAsrTimeout(generation, true);
         }
     }
@@ -370,6 +416,7 @@ public final class WakeService extends Service {
             if (speechTest) {
                 updateStatus("试说：没有听清，请靠近麦克风再说一次");
             } else {
+                FeedbackRuntime.sink().emit(generation, FeedbackEvent.Type.NO_SPEECH, "");
                 assistantController.recognitionFailed(generation);
                 updateStatus("没有听清，正在监听：你好灵犀 / 灵犀灵犀");
             }

@@ -35,6 +35,10 @@ public final class ScreenController {
     private static final long COMMAND_TIMEOUT_MS = 4_000L;
     private static final long SCREENSHOT_TIMEOUT_MS = 6_000L;
     private static final long AWAIT_POLL_MS = 25L;
+    /** A window event starts a short quiet period; the first event alone is not completion. */
+    private static final long AWAIT_QUIET_MS = 250L;
+    /** Feedback must be confirmed hidden before the first target-window read. */
+    private static final long CAPTURE_ISOLATION_TIMEOUT_MS = 150L;
     /** Kept free on every capture so the model call still has time budget afterwards. */
     private static final long MODEL_RESERVE_MS = 1_500L;
     private static final long MIN_SCREENSHOT_TIMEOUT_MS = 1_000L;
@@ -108,6 +112,27 @@ public final class ScreenController {
     }
 
     /**
+     * Process-wide hook that hides every feedback host before a real window read, capture or
+     * action. The production implementation is installed by the feedback runtime; JVM tests
+     * inject a deterministic gate. A failed gate stops the operation before any bridge command.
+     */
+    public interface CaptureGate {
+        CaptureLease acquire(long timeoutMs);
+    }
+
+    public interface CaptureLease extends AutoCloseable {
+        @Override void close();
+    }
+
+    private static final CaptureLease NO_ISOLATION = () -> { };
+    private static volatile CaptureGate globalCaptureGate;
+
+    /** Installs the one process-wide feedback isolation gate; {@code null} restores no-op. */
+    public static void installCaptureGate(CaptureGate gate) {
+        globalCaptureGate = gate;
+    }
+
+    /**
      * Live window facts. The production implementation binds to the accessibility service
      * statics; unit tests inject a fake so frame lifecycle is testable on the JVM.
      */
@@ -153,6 +178,7 @@ public final class ScreenController {
     private final RootBridge shell;
     private final Clock clock;
     private final WindowSource window;
+    private final CaptureGate captureGate;
     private final int displayWidth;
     private final int displayHeight;
     private ScreenBudget budget;
@@ -177,11 +203,17 @@ public final class ScreenController {
 
     ScreenController(int displayWidth, int displayHeight, RootBridge shell, Clock clock,
                      WindowSource window) {
+        this(displayWidth, displayHeight, shell, clock, window, null);
+    }
+
+    ScreenController(int displayWidth, int displayHeight, RootBridge shell, Clock clock,
+                     WindowSource window, CaptureGate captureGate) {
         this.displayWidth = displayWidth;
         this.displayHeight = displayHeight;
         this.shell = shell;
         this.clock = clock;
         this.window = window;
+        this.captureGate = captureGate;
     }
 
     /** Starts a new short task. Every screen action consumes one unit of the shared budget. */
@@ -241,46 +273,53 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
-        // Fresh identity gate before anything else: unknown window or sensitive package
-        // fails closed before a capture is even queued.
-        String capturedPackage = window.packageName();
-        if (capturedPackage == null) {
-            throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+        CaptureLease isolation = acquireIsolation();
+        try {
+            // Fresh identity gate after isolation: unknown window or sensitive package
+            // fails closed before a capture is even queued.
+            String capturedPackage = window.packageName();
+            if (capturedPackage == null) {
+                throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+            }
+            int capturedWindow = window.windowId();
+            ScreenSafety.checkPackageName(capturedPackage);
+            // One fresh safety scan before the capture starts; the same index is reused for
+            // the observation so a capture never serializes behind a second traversal.
+            NodeIndex nodes = window.nodes(displayWidth, displayHeight);
+            if (nodes == null) {
+                throw new IllegalStateException("节点读取不可用，已停止截图");
+            }
+            assertIndexSafe(nodes);
+            if (!isSameWindow(capturedPackage, capturedWindow)) {
+                throw new IllegalStateException("窗口已切换，取消采集");
+            }
+            long sequence = window.changeSequence();
+            long started = clock.now();
+            if (token != null) {
+                token.check();
+            }
+            String image = encodeForModel(shell.runScreenshot(screenshotTimeoutMs()));
+            if (token != null) {
+                token.check();
+            }
+            // Pre-send binding re-check: package AND window id must still match the frame that
+            // was scanned and captured; anything else is dropped instead of reaching the model.
+            if (!isSameWindow(capturedPackage, capturedWindow)) {
+                discardFrameCache();
+                throw new IllegalStateException("截图期间窗口已切换，本次画面已丢弃，不会发送");
+            }
+            Observation observation = new Observation(nodes, displayWidth, displayHeight, image,
+                    true, capturedPackage, capturedWindow, nodes.isCoverageComplete());
+            publishObservation(observation, clock.now(), sequence);
+            Log.i(TAG, "observation timing: capture+encode=" + (clock.now() - started)
+                    + "ms actionableNodes=" + nodes.getNodes().size()
+                    + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial"));
+            return observation;
+        } finally {
+            // The screenshot stream is fully drained before this point, so feedback may be
+            // restored without extending isolation into the later HTTP request.
+            isolation.close();
         }
-        int capturedWindow = window.windowId();
-        ScreenSafety.checkPackageName(capturedPackage);
-        // One fresh safety scan before the capture starts; the same index is reused for the
-        // observation so a capture never serializes behind a second traversal.
-        NodeIndex nodes = window.nodes(displayWidth, displayHeight);
-        if (nodes == null) {
-            throw new IllegalStateException("节点读取不可用，已停止截图");
-        }
-        assertIndexSafe(nodes);
-        if (!isSameWindow(capturedPackage, capturedWindow)) {
-            throw new IllegalStateException("窗口已切换，取消采集");
-        }
-        long sequence = window.changeSequence();
-        long started = clock.now();
-        if (token != null) {
-            token.check();
-        }
-        String image = encodeForModel(shell.runScreenshot(screenshotTimeoutMs()));
-        if (token != null) {
-            token.check();
-        }
-        // Pre-send binding re-check: package AND window id must still match the frame that
-        // was scanned and captured; anything else is dropped instead of reaching the model.
-        if (!isSameWindow(capturedPackage, capturedWindow)) {
-            discardFrameCache();
-            throw new IllegalStateException("截图期间窗口已切换，本次画面已丢弃，不会发送");
-        }
-        Observation observation = new Observation(nodes, displayWidth, displayHeight, image,
-                true, capturedPackage, capturedWindow, nodes.isCoverageComplete());
-        publishObservation(observation, clock.now(), sequence);
-        Log.i(TAG, "observation timing: capture+encode=" + (clock.now() - started)
-                + "ms actionableNodes=" + nodes.getNodes().size()
-                + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial"));
-        return observation;
     }
 
     /**
@@ -297,10 +336,21 @@ public final class ScreenController {
         if (clock.now() - lastObservationAtMs > ScreenPulse.SCREENSHOT_REUSE_WINDOW_MS) {
             return false;
         }
-        if (window.changeSequence() != lastObservationSequence) {
+        CaptureLease isolation;
+        try {
+            isolation = acquireIsolation();
+        } catch (RuntimeException unavailable) {
+            // Never reuse a frame when the current target window cannot be read cleanly.
             return false;
         }
-        return isSameWindow(frame.getPackageName(), frame.getWindowId());
+        try {
+            if (window.changeSequence() != lastObservationSequence) {
+                return false;
+            }
+            return isSameWindow(frame.getPackageName(), frame.getWindowId());
+        } finally {
+            isolation.close();
+        }
     }
 
     /** Drops the whole frame: image, node index and window binding. Never throws. */
@@ -402,16 +452,21 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
-        assertObservationAllowed();
-        if (!tryConsumeAction()) {
-            throw new IllegalStateException("本次任务屏幕操作预算已用完");
+        CaptureLease isolation = acquireIsolation();
+        try {
+            assertObservationAllowedNow();
+            if (!tryConsumeAction()) {
+                throw new IllegalStateException("本次任务屏幕操作预算已用完");
+            }
+            String result = action.run();
+            // Every action invalidates the frame it was based on; the orchestrator waits for
+            // the window to settle and captures a fresh screenshot for the next model request,
+            // so a later action can never be bound to a pre-action frame.
+            discardFrameCache();
+            return result;
+        } finally {
+            isolation.close();
         }
-        String result = action.run();
-        // Every action invalidates the frame it was based on; the orchestrator waits for the
-        // window to settle and captures a fresh screenshot for the next model request, so a
-        // later action can never be bound to a pre-action frame.
-        discardFrameCache();
-        return result;
     }
 
     private boolean tryConsumeAction() {
@@ -434,12 +489,19 @@ public final class ScreenController {
             limit = Math.min(limit, Math.max(0L, remaining.getAsLong()));
         }
         long startSequence = window.changeSequence();
+        long observedSequence = startSequence;
+        long quietDeadline = Long.MAX_VALUE;
         long deadline = clock.now() + limit;
         while (clock.now() < deadline) {
             if (token != null) {
                 token.check();
             }
-            if (window.changeSequence() != startSequence) {
+            long sequence = window.changeSequence();
+            if (sequence != observedSequence) {
+                observedSequence = sequence;
+                quietDeadline = Math.min(deadline, clock.now() + AWAIT_QUIET_MS);
+            }
+            if (clock.now() >= quietDeadline) {
                 return;
             }
             try {
@@ -463,12 +525,29 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
+        CaptureLease isolation = acquireIsolation();
+        try {
+            assertObservationAllowedNow();
+        } finally {
+            isolation.close();
+        }
+    }
+
+    private void assertObservationAllowedNow() {
         assertSafeWindow();
         Observation frame = lastObservation;
         if (frame == null || !isSameWindow(frame.getPackageName(), frame.getWindowId())) {
             discardFrameCache();
             throw new IllegalStateException("窗口已切换，最近一次画面绑定失效，已丢弃且不会上传");
         }
+    }
+
+    private CaptureLease acquireIsolation() {
+        CaptureGate gate = captureGate != null ? captureGate : globalCaptureGate;
+        if (gate == null) {
+            return NO_ISOLATION;
+        }
+        return gate.acquire(CAPTURE_ISOLATION_TIMEOUT_MS);
     }
 
     /** Fail closed when nodes/package cannot be inspected; never blind-tap a system window. */

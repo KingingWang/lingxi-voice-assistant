@@ -7,13 +7,18 @@ import java.util.List;
 
 /** Only completed text pairs cross task boundaries. Never retain a request or tool transcript. */
 public final class ConversationHistory {
+    /** Local-only provenance for read-back; never serialized into a model request. */
+    public enum Source { ANSWER, LOCAL_INFO, ACTION_RECEIPT, NOT_REPEATABLE }
+
     public static final class Turn {
         public final String user;
         public final String assistant;
+        public final Source source;
 
-        Turn(String user, String assistant) {
+        Turn(String user, String assistant, Source source) {
             this.user = user;
             this.assistant = assistant;
+            this.source = source == null ? Source.ANSWER : source;
         }
     }
 
@@ -24,10 +29,14 @@ public final class ConversationHistory {
     private final Deque<Turn> turns = new ArrayDeque<>();
 
     public synchronized void add(String user, String assistant) {
+        add(user, assistant, Source.ANSWER);
+    }
+
+    public synchronized void add(String user, String assistant, Source source) {
         if (user == null || assistant == null
                 || user.trim().isEmpty() || assistant.trim().isEmpty()) return;
         turns.addLast(new Turn(truncate(user.trim(), MAX_USER_CHARS),
-                truncate(assistant.trim(), MAX_ASSISTANT_CHARS)));
+                truncate(assistant.trim(), MAX_ASSISTANT_CHARS), source));
         while (turns.size() > MAX_TURNS || totalChars() > MAX_TOTAL_CHARS) {
             turns.removeFirst();
         }
@@ -39,6 +48,11 @@ public final class ConversationHistory {
 
     public synchronized void clear() {
         turns.clear();
+    }
+
+    /** Newest turn only; read-back never falls back to an older, more private reply. */
+    public synchronized Turn latest() {
+        return turns.peekLast();
     }
 
     private int totalChars() {

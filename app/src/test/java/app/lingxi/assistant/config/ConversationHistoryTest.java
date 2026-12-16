@@ -1,6 +1,7 @@
 package app.lingxi.assistant.config;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -75,6 +76,30 @@ public class ConversationHistoryTest {
         history.add("用户", "助手");
         history.clear();
         assertEquals(Collections.emptyList(), history.snapshot());
+    }
+
+    @Test public void latestReturnsOnlyTheNewestTurnAndKeepsItsLocalSource() {
+        ConversationHistory history = new ConversationHistory();
+        assertEquals(null, history.latest());
+        history.add("查天气", "明天小雨。", ConversationHistory.Source.LOCAL_INFO);
+        history.add("打开日历", "指令已发出。", ConversationHistory.Source.ACTION_RECEIPT);
+        ConversationHistory.Turn latest = history.latest();
+        assertEquals("打开日历", latest.user);
+        assertEquals("指令已发出。", latest.assistant);
+        assertEquals(ConversationHistory.Source.ACTION_RECEIPT, latest.source);
+        history.clear();
+        assertEquals(null, history.latest());
+    }
+
+    @Test public void sourceStaysLocalAndModelSnapshotStillHoldsPlainText() {
+        ConversationHistory history = new ConversationHistory();
+        history.add("用户", "助手");
+        ConversationHistory.Turn turn = history.snapshot().get(0);
+        assertEquals(ConversationHistory.Source.ANSWER, turn.source);
+        List<ConversationHistory.Turn> snapshot = history.snapshot();
+        assertEquals(1, snapshot.size());
+        assertEquals("用户", snapshot.get(0).user);
+        assertEquals("助手", snapshot.get(0).assistant);
     }
 
     private static String repeat(String unit, int times) {

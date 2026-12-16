@@ -7,6 +7,7 @@ import org.junit.Test;
 
 import java.io.File;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import app.lingxi.assistant.llm.CancelToken;
 
@@ -59,6 +60,31 @@ public final class ScreenControllerWaitTest {
         } catch (CancelToken.CancelledException expected) {
             assertTrue(System.currentTimeMillis() - started < 500L);
         }
+    }
+
+    @Test public void firstWindowEventDoesNotEndTheSettleWaitEarly() {
+        AtomicLong sequence = new AtomicLong();
+        ScreenController.WindowSource changing = new ScreenController.WindowSource() {
+            @Override public String packageName() { return "com.example.tv"; }
+            @Override public int windowId() { return 7; }
+            @Override public long changeSequence() {
+                return sequence.incrementAndGet() / 3L;
+            }
+            @Override public NodeIndex nodes(int width, int height) {
+                return new NodeIndex(new java.util.ArrayList<NodeIndex.Node>(), true, false,
+                        new java.util.ArrayList<int[]>());
+            }
+            @Override public int[] liveCenter(NodeIndex index, int id) { return null; }
+        };
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), System::currentTimeMillis, changing);
+        controller.beginTask(new CancelToken());
+        long started = System.currentTimeMillis();
+        controller.awaitChange(600L);
+        long elapsed = System.currentTimeMillis() - started;
+        assertTrue("continuous window changes must remain bounded, waited " + elapsed,
+                elapsed >= 500L && elapsed < 2_000L);
+        assertTrue(sequence.get() > 3L);
     }
 
     @Test public void bridgeAvailabilityIsFalseWithoutDeployedDirectory() {

@@ -12,6 +12,7 @@ import android.widget.TextView;
 
 import app.lingxi.assistant.R;
 import app.lingxi.assistant.config.AppSettings;
+import app.lingxi.assistant.feedback.FeedbackRuntime;
 import app.lingxi.assistant.screen.ScreenAccessibilityService;
 import app.lingxi.assistant.screen.ScreenController;
 import app.lingxi.assistant.sharjeck.SharjeckCapabilities;
@@ -71,6 +72,37 @@ public final class DiagnosticsView extends ScrollView {
                         : "未配置时仅支持部分原生指令。");
         addRow("看图授权", settings.isScreenEnabled() ? "已允许" : "已关闭", TvUi.COLOR_MUTED,
                 "开启后唤醒时会预采集，每次助手模型请求都尝试发送当前画面和可点击节点。");
+        FeedbackRuntime.Diagnostic feedback = FeedbackRuntime.diagnostic();
+        if (feedback == FeedbackRuntime.Diagnostic.DISABLED
+                && settings.getFeedbackSettings().enabled) {
+            feedback = FeedbackRuntime.Diagnostic.WAITING_FOR_ACCESSIBILITY;
+        }
+        String feedbackState;
+        String feedbackDetail;
+        int feedbackColor;
+        switch (feedback) {
+            case AVAILABLE:
+                feedbackState = "可用";
+                feedbackColor = TvUi.COLOR_OK;
+                feedbackDetail = "仅表示反馈窗口已连接；不代表截图隔离或播报完成已验证。";
+                break;
+            case MOUNT_FAILED:
+                feedbackState = "本次挂载失败";
+                feedbackColor = TvUi.COLOR_WARN;
+                feedbackDetail = "屏幕提示不可用，语音仍可用；不会自动调整音量。";
+                break;
+            case WAITING_FOR_ACCESSIBILITY:
+                feedbackState = "等待无障碍服务";
+                feedbackColor = TvUi.COLOR_WARN;
+                feedbackDetail = "未开启无障碍时不显示跨应用反馈，语音问答和本地控制继续可用。";
+                break;
+            default:
+                feedbackState = "已关闭";
+                feedbackColor = TvUi.COLOR_MUTED;
+                feedbackDetail = "在家人设置中单独开启；不会改变看图授权。";
+                break;
+        }
+        addRow("语音反馈", feedbackState, feedbackColor, feedbackDetail);
         boolean bridge = ScreenController.isBridgeAvailable();
         addRow("屏幕控制桥接", bridge ? "目录可访问（未验证）" : "不可用",
                 bridge ? TvUi.COLOR_OK : TvUi.COLOR_MUTED,

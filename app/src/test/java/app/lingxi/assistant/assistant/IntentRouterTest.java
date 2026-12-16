@@ -2,6 +2,7 @@ package app.lingxi.assistant.assistant;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -123,6 +124,27 @@ public final class IntentRouterTest {
         assertFalse(IntentRouter.isInformationQuestion("能不能播放豫剧"));
         assertFalse(IntentRouter.isInformationQuestion("帮我点一下屏幕"));
         assertTrue(IntentRouter.isQuestion("今天几点了"));
+    }
+
+    @Test public void readBackMatchesOnlyWholeReadOnlyPhrases() {
+        for (String text : new String[]{"再说一遍", "再念一遍", "刚才说什么", "我没听清",
+                "请再说一遍", "帮我再念一遍"}) {
+            assertEquals(text, IntentRouter.RepeatKind.REPEAT_SPEECH,
+                    IntentRouter.repeatRequest(text));
+        }
+        for (String text : new String[]{"刚才那个再显示一下", "再显示一下",
+                "再看一下刚才的回答", "帮我再显示一下"}) {
+            assertEquals(text, IntentRouter.RepeatKind.REDISPLAY,
+                    IntentRouter.repeatRequest(text));
+        }
+    }
+
+    @Test public void readBackNeverCapturesNewActionsNegationsOrCompoundRequests() {
+        for (String text : new String[]{"再来一遍", "再播放一遍", "再点一次", "重新查天气",
+                "别再说一遍", "再说一遍然后打开日历", "再说一遍然后打开日历和天气",
+                "再显示一下然后打开日历", "不说一遍", "", null}) {
+            assertNull(text, IntentRouter.repeatRequest(text));
+        }
     }
 
     @Test public void prefetchesOnlyObviousCurrentLocationWeather() {

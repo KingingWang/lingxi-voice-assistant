@@ -31,7 +31,8 @@ public final class InformationServices {
         this.news = new NewsService(fetcher, clock);
     }
 
-    public String weather(String day, CancelToken token, long timeoutMs) throws IOException {
+    public WeatherResult weatherResult(String day, CancelToken token, long timeoutMs)
+            throws IOException {
         long deadline = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
         LocationResolver.GeoPoint point = null;
@@ -42,6 +43,11 @@ public final class InformationServices {
             // wttr.in can infer a coarse location from the caller IP when no point is known.
         }
         return weather.query(point, day, token, remaining(deadline));
+    }
+
+    /** Text adapter for the model tool; the card reads {@link #weatherResult} directly. */
+    public String weather(String day, CancelToken token, long timeoutMs) throws IOException {
+        return weatherResult(day, token, timeoutMs).text();
     }
 
     public String news(String category, CancelToken token, long timeoutMs) throws IOException {

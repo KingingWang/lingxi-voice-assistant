@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import app.lingxi.assistant.feedback.FeedbackEvent;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.llm.ChatResponse;
@@ -34,6 +35,9 @@ final class TaskRunner {
         String act(ToolCall call);
         String weather(String day) throws IOException;
         String news(String category) throws IOException;
+
+        /** Optional visual progress. It never changes routing, tools or model messages. */
+        default void progress(FeedbackEvent.Type type, String payload) { }
     }
 
     private final TaskSession task;
@@ -107,6 +111,9 @@ final class TaskRunner {
             }
             if (!ExecutionPolicy.valid(response, source.offered)) return incomplete();
             ToolCall call = response.getToolCalls().get(0);
+            // The eighth request is the last one. A side-effecting tool here could never be
+            // reviewed by a following model turn, so stop honestly before executing it.
+            if (turn == 7) return incomplete();
             messages.add(Messages.assistant(response));
             String result = execute(call, remote.get(call.getName()));
             if (result == null) return ""; // native app owns speech
@@ -242,7 +249,10 @@ final class TaskRunner {
             if (!result.isEmpty()) return result;
             if (!observe) return null;
             task.search = text;
+            task.review = true;
+            task.reviewAnnounced = false;
             port.extend();
+            port.progress(FeedbackEvent.Type.WAIT_SCREEN, "");
             return "已发送搜索；请在有最新画面时复核。";
         }
         if ("memory_save".equals(name)) {
@@ -290,7 +300,10 @@ final class TaskRunner {
         String action = "screen_tap".equals(name) ? "点击" : "screen_swipe".equals(name) ? "滑动" : "按键";
         task.result(Effect.SENT, "已发送" + action + "操作，结果未核实。");
         task.search = "";
+        task.review = true;
+        task.reviewAnnounced = false;
         task.confirmationOnly = single;
+        port.progress(FeedbackEvent.Type.WAIT_SCREEN, "");
         return result + "；请根据新画面复核，不能确认时不要声称完成。";
     }
 

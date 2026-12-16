@@ -19,6 +19,13 @@ OLD_SERVICE="com.kingingwang.sharjeckwake/.WakeService"
 EXPECTED_SDK="28"
 ALLOWED_MODELS="SK-L1002 SK_L1002"
 
+# Android build tools such as apksigner invoke `java` from PATH. A configured JAVA_HOME is
+# therefore preferred before the APK signature gate.
+if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+  PATH="${JAVA_HOME}/bin:${PATH}"
+  export PATH
+fi
+
 die() {
   printf 'ERROR: %s\n' "$*" >&2
   exit 1
