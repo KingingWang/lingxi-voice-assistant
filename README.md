@@ -8,6 +8,9 @@
 只检查识别，不执行指令。再次唤醒后说“算了”或“我说错了”可停止后续操作，
 不能撤回第三方已收到的指令。界面规范见 [DESIGN.md](DESIGN.md)。
 
+开发交接：[AI 双环执行引擎 · 实施与验收方案](docs/AI_DUAL_LOOP.md)（A～D 已实现并通过
+本地模拟验证；E 待真机验收，正式默认仍为 `BASELINE`）。
+
 ## 唤醒模型与兼容范围
 
 **当前版本不需要附带“灵犀灵犀”唤醒模型。** 项目没有本地 KWS、sherpa-onnx 模型或
@@ -120,6 +123,38 @@ API 地址可填写根路径、`/v1` 或完整 `/chat/completions` 地址。所�
 - 明确的单动作请求只执行一次，下一轮关闭操作工具、只复核并回答；无图时不宣称操作成功。
   多步任务最多 8 轮模型调用，第 8 轮只收最终答复，不再提供工具。
 
+## AI 双环执行引擎
+
+A～D 已接入真实 `TaskRunner`：外环仍由模型理解和决策，本地内环负责动作反馈、页面指纹、
+条件等待、重复/循环阻断、共享预算和最多两步的影视短流程。`loop` 摘要只进入本轮最新视觉
+消息；截图、完整节点和 `action_hint` 的原有授权、安全隔离及内存寿命不变。
+
+| 编译模式 | 行为 |
+|---|---|
+| `BASELINE` | 默认。保持原单步工具、提示词、等待和回执，不启用双环改动。 |
+| `SHADOW` | 只在原帧上计算并丢弃建议；不额外抓帧、探测、改请求或执行。 |
+| `GUARDED` | 启用反馈、去重、条件等待、保守收尾和 `loop` 摘要；不提供组合工具。 |
+| `VIDEO` | 在 `GUARDED` 上按适配器提供 `screen_navigate`，每个任务最多进入一次内环。 |
+
+生产 `VideoProfiles` 当前为空，**没有任何真实影视应用已获连续动作放行**。即使编译 `VIDEO`，
+没有已验收适配器也不会执行内环；合成 `FakeVideoProfile` 只存在于测试源码。`VIDEO` 的目标
+任务还会关闭原子屏幕工具，防止绕过唯一结果和循环检查。
+
+构建时选择模式，例如：
+
+```bash
+./gradlew -PLINGXI_LOOP_MODE=GUARDED testDebugUnitTest assembleRelease
+```
+
+可将 `GUARDED` 换成 `SHADOW` 或 `VIDEO`。不传 `-PLINGXI_LOOP_MODE` 并重新构建即回退
+`BASELINE`；这是编译期开关，不是家人设置或模型可改的运行时开关。部署仍须使用同签名包并
+遵守现有设备授权流程，不清数据、不重置看图授权。
+
+合成 V01 回放中，从搜索起点开始的模型请求由 4 次降为 3 次，从已有唯一结果开始由 3 次降为
+2 次；两种场景都保留末次复核，屏幕动作与抓帧次数不增加。这只是固定模拟脚本的请求计数，
+不是实机时延、Token、缓存或成功率结论。目标机已完成部分部署和真实模型验证，但影视播放、
+复述及系统抓帧仍有问题，D01～D09 尚未完整通过；详见设计文档第 12、13 节，当前不放行连续动作。
+
 ## 语音反馈
 
 语音反馈用于让老人知道“可以说了、听成了什么、结果是什么”。P0/P1 已实现，但跨应用反馈
@@ -165,6 +200,8 @@ API 地址可填写根路径、`/v1` 或完整 `/chat/completions` 地址。所�
 ## 系统提示词（可手动修改）
 
 - 完整系统提示词模板：`app/src/main/assets/prompts/system_prompt.md`。
+- 双环附加片段：`prompts/loop_guarded.md` 和 `prompts/loop_video.md`，分别只在
+  `GUARDED` 及以上、`VIDEO` 模式组合进系统提示词；`BASELINE` 不读取也不拼接。
 - 夏杰完整能力表：`app/src/main/assets/prompts/sharjeck_capabilities.md`。
 - 直通夏杰白名单：`app/src/main/assets/commands/direct_commands.md`。每行一条，修改后重新构建安装。
 - `system_prompt.md` 中的 `{{SHARJECK_CAPABILITIES}}`、`{{INSTALLED_APPS}}`、`{{MEMORY}}`

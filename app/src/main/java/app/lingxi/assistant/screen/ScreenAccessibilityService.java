@@ -112,7 +112,8 @@ public final class ScreenAccessibilityService extends AccessibilityService {
                 && visited[0] < MAX_VISITED_NODES
                 && android.os.SystemClock.elapsedRealtime() < deadline;
         return new NodeIndex(scan.nodes, coverageComplete,
-                scan.staticSensitive, scan.sensitiveRegions);
+                scan.staticSensitive, scan.sensitiveRegions, scan.focusNodeId,
+                scan.loading, scan.error, scan.fullscreen, scan.boundary);
     }
 
     /** Re-resolves a node and returns its live center, or null when it is gone. */
@@ -136,6 +137,9 @@ public final class ScreenAccessibilityService extends AccessibilityService {
                 return null;
             }
             try {
+                if (!live.isClickable() || !live.isEnabled() || !live.isVisibleToUser()) {
+                    return null;
+                }
                 Rect bounds = new Rect();
                 live.getBoundsInScreen(bounds);
                 if (bounds.isEmpty()) {
@@ -215,6 +219,12 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         if (node.isPassword() || ScreenSafety.isHardSensitive(text) || ScreenSafety.isHardSensitive(description)) {
             scan.staticSensitive = true;
         }
+        if (text.contains("正在搜索") || text.contains("加载中") || text.contains("缓冲")) {
+            scan.loading = true;
+        }
+        if (text.contains("加载失败") || text.contains("播放失败")) scan.error = true;
+        if (text.contains("退出全屏")) scan.fullscreen = true;
+        if (text.contains("已经到底") || text.contains("没有更多")) scan.boundary = true;
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
         boolean onScreen = !bounds.isEmpty() && bounds.right > 0 && bounds.bottom > 0
@@ -230,7 +240,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         }
         if (node.isClickable() && onScreen) {
             scan.nodes.add(new Node(scan.nodes.size(), text, description,
-                    true, bounds.left, bounds.top, bounds.right, bounds.bottom));
+                    true, node.isFocused(), node.isSelected(),
+                    node.isEnabled(), node.isVisibleToUser(),
+                    bounds.left, bounds.top, bounds.right, bounds.bottom));
+            if (node.isFocused()) scan.focusNodeId = scan.nodes.size() - 1;
         }
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount && scan.nodes.size() < MAX_NODES
@@ -255,5 +268,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         final List<int[]> sensitiveRegions = new ArrayList<>();
         boolean staticSensitive;
         boolean incomplete;
+        int focusNodeId = -1;
+        boolean loading;
+        boolean error;
+        boolean fullscreen;
+        boolean boundary;
     }
 }

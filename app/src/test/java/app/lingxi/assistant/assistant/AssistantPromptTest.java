@@ -184,4 +184,22 @@ public final class AssistantPromptTest {
                 "\uFEFF\n# 标题\n".getBytes(StandardCharsets.UTF_8)));
         assertEquals("# 标题", text);
     }
+
+    @Test public void dualLoopPromptFragmentsAreOptionalBoundedAndKeepAllPlaceholders() {
+        String base = PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT);
+        String guarded = PromptTestFiles.read("prompts/loop_guarded.md");
+        String video = PromptTestFiles.read("prompts/loop_video.md");
+        assertFalse(base.contains("本地执行证据"));
+        assertFalse(guarded.contains("screen_navigate"));
+        assertTrue(video.contains("screen_navigate"));
+        String combined = base + "\n" + guarded + "\n" + video;
+        assertTrue(combined.length() < 20_000);
+        String rendered = AssistantPrompt.build(combined,
+                PromptTestFiles.read(PromptAssets.SHARJECK_CAPABILITIES), "应用", "记忆");
+        assertFalse(rendered.contains(AssistantPrompt.SHARJECK_CAPABILITIES));
+        assertFalse(rendered.contains(AssistantPrompt.INSTALLED_APPS));
+        assertFalse(rendered.contains(AssistantPrompt.MEMORY));
+        assertTrue(rendered.contains("不自动调整媒体、夏杰播报或麦克风音量"));
+        assertTrue(rendered.contains("不关闭或禁用 Wi-Fi、蓝牙、网络"));
+    }
 }

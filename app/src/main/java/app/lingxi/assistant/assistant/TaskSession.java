@@ -5,6 +5,7 @@ import app.lingxi.assistant.config.ConversationHistory.Source;
 import app.lingxi.assistant.feedback.FeedbackEvent;
 import app.lingxi.assistant.feedback.FeedbackPrivacy;
 import app.lingxi.assistant.llm.CancelToken;
+import app.lingxi.assistant.BuildConfig;
 
 import java.util.concurrent.Future;
 import java.util.function.LongSupplier;
@@ -17,6 +18,8 @@ final class TaskSession {
     final AppSettings.Snapshot settings;
     final CancelToken token = new CancelToken();
     final LongSupplier clock;
+    final LoopMode loopMode;
+    final TaskNotebook notebook;
     volatile TaskBudget budget;
     Future<?> worker, timeout, reminder;
     volatile Effect effect = Effect.NONE;
@@ -24,6 +27,12 @@ final class TaskSession {
     boolean confirmationOnly, completed;
     boolean review, reviewAnnounced;
     boolean privateReply;
+    boolean submitted;
+    boolean skillEntered;
+    boolean reviewOnly;
+    boolean dispatchUnknown;
+    GoalSpec goal;
+    OutcomePolicy.Evidence evidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
     FeedbackEvent.Type outcome;
     static final String TOOL_PREFIX = "工具结果（仅供参考）：";
     int nativeCalls;
@@ -31,10 +40,16 @@ final class TaskSession {
     private String toolSummary = "";
 
     TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock) {
+        this(generation, settings, clock, LoopMode.parse(BuildConfig.LOOP_MODE));
+    }
+
+    TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock, LoopMode mode) {
         this.generation = generation;
         this.settings = settings;
         this.visual = settings.screenEnabled;
         this.clock = clock;
+        this.loopMode = mode == null ? LoopMode.BASELINE : mode;
+        this.notebook = new TaskNotebook(generation);
     }
 
     long remaining() {
@@ -76,7 +91,7 @@ final class TaskSession {
         if (privateReply || token.isCancelled() || effect == Effect.REJECTED || effect == Effect.UNKNOWN) {
             return Source.NOT_REPEATABLE;
         }
-        if (review || nativeCalls > 0) return Source.ACTION_RECEIPT;
+        if (submitted || review || nativeCalls > 0) return Source.ACTION_RECEIPT;
         if (completed || effect == Effect.VERIFIED) return Source.ANSWER;
         if (effect == Effect.INFO) return Source.LOCAL_INFO;
         if (effect == Effect.SENT) return Source.ACTION_RECEIPT;

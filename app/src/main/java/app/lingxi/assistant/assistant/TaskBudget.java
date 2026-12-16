@@ -27,6 +27,10 @@ final class TaskBudget {
         return screen.tryAction(nowMs);
     }
 
+    int usedActions() {
+        return screen.usedActions();
+    }
+
     boolean tryMcpCall(long nowMs) {
         if (remainingMs(nowMs) <= 0L || mcpCalls >= MAX_MCP_CALLS) return false;
         mcpCalls++;

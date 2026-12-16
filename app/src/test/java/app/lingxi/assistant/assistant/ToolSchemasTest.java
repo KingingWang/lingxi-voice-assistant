@@ -23,4 +23,23 @@ public class ToolSchemasTest {
         assertFalse(names.toString().contains("wifi"));
         assertFalse(names.toString().contains("bluetooth"));
     }
+
+    @Test public void videoGoalIsSeparateAndRejectsArbitraryStepsBySchema() {
+        ToolSpec goal = ToolSchemas.videoNavigation();
+        assertTrue(goal.getName().equals("screen_navigate"));
+        String schema = app.lingxi.assistant.util.Json.write(goal.getParameters());
+        assertTrue(schema.contains("PLAY_FULLSCREEN"));
+        assertTrue(schema.contains("TV_SERIES"));
+        assertTrue(schema.contains("MOVIE"));
+        assertTrue(schema.contains("\"additionalProperties\":false"));
+        Object properties = goal.getParameters().get("properties");
+        assertTrue(properties instanceof java.util.Map);
+        java.util.Map<?, ?> fields = (java.util.Map<?, ?>) properties;
+        assertFalse(fields.containsKey("steps"));
+        assertFalse(fields.containsKey("script"));
+        assertFalse(fields.containsKey("max_actions"));
+        for (ToolSpec tool : ToolSchemas.baseTools()) {
+            assertFalse(tool.getName().equals("screen_navigate"));
+        }
+    }
 }

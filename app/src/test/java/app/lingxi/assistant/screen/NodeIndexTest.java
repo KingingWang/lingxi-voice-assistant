@@ -94,4 +94,20 @@ public class NodeIndexTest {
         assertFalse(index.hasStaticSensitiveText());
         assertFalse(index.isSensitivePoint(10, 10));
     }
+
+    @Test public void localFocusAndEnabledFactsNeverLeakIntoModelNodeMaps() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(new Node(0, "播放", "", true, true, true,
+                false, false, 0, 0, 100, 100));
+        NodeIndex index = new NodeIndex(nodes, true, false, new ArrayList<int[]>(), 0);
+        assertTrue(index.getNodes().get(0).isFocused());
+        assertTrue(index.getNodes().get(0).isSelected());
+        assertFalse(index.getNodes().get(0).isEnabled());
+        assertFalse(index.getNodes().get(0).isVisible());
+        String uploaded = app.lingxi.assistant.util.Json.write(index.toMapList(100, 100));
+        assertFalse(uploaded.contains("focused"));
+        assertFalse(uploaded.contains("selected"));
+        assertFalse(uploaded.contains("enabled"));
+        assertFalse(uploaded.contains("visible"));
+    }
 }

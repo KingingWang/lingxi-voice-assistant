@@ -194,6 +194,7 @@ public final class ScreenController {
     private volatile Observation lastObservation;
     private volatile long lastObservationAtMs;
     private volatile long lastObservationSequence;
+    private volatile long lastActionSequence;
     private final ScreenPulse.RepeatTapGuard repeatTapGuard = new ScreenPulse.RepeatTapGuard();
 
     public ScreenController(int displayWidth, int displayHeight) {
@@ -250,6 +251,16 @@ public final class ScreenController {
     public void extendForVideo() {
         ScreenBudget current = budget;
         if (current != null) current.extendForVideo();
+    }
+
+    /** Native search marks the event position before its external command is dispatched. */
+    public void markExternalAction() {
+        lastActionSequence = window.changeSequence();
+    }
+
+    /** Event position captured inside the guarded action path, immediately before dispatch. */
+    public long lastActionSequence() {
+        return lastActionSequence;
     }
 
     /** Internal hook for the orchestrator's shared 20s / 5-action budget. */
@@ -386,6 +397,14 @@ public final class ScreenController {
         lastObservation = frame.withoutImage();
     }
 
+    /** Text-free page summary derived from the retained, already safety-scanned observation. */
+    public ScreenFacts currentFacts() {
+        Observation frame = lastObservation;
+        if (frame == null) return null;
+        return ScreenFacts.from(frame.nodes, frame.packageName, frame.windowId,
+                frame.width, frame.height);
+    }
+
     /**
      * Publishes one captured frame as the single latest observation. Package-private so unit
      * tests can install a frame without Android services; {@link #observe()} uses the same
@@ -477,6 +496,7 @@ public final class ScreenController {
             if (!tryConsumeAction()) {
                 throw new IllegalStateException("本次任务屏幕操作预算已用完");
             }
+            lastActionSequence = window.changeSequence();
             String result = action.run();
             // Every action invalidates the frame it was based on; the orchestrator waits for
             // the window to settle and captures a fresh screenshot for the next model request,
@@ -540,6 +560,14 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
+    }
+
+    /** Uses the pre-dispatch sequence so an early window event cannot be missed. */
+    public ConditionWaiter.Result awaitChangeSince(long beforeSequence, long maxMs) {
+        long remaining = remainingMs == null ? maxMs : remainingMs.getAsLong();
+        return ConditionWaiter.await(beforeSequence, maxMs, remaining,
+                clock::now, window::changeSequence, Thread::sleep, token, null,
+                this::checkPermission);
     }
 
     /**

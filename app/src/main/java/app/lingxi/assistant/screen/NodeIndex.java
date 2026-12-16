@@ -19,6 +19,10 @@ public final class NodeIndex {
         private final String text;
         private final String description;
         private final boolean clickable;
+        private final boolean focused;
+        private final boolean selected;
+        private final boolean enabled;
+        private final boolean visible;
         private final int left;
         private final int top;
         private final int right;
@@ -26,10 +30,28 @@ public final class NodeIndex {
 
         public Node(int id, String text, String description, boolean clickable,
                     int left, int top, int right, int bottom) {
+            this(id, text, description, clickable, false, false,
+                    true, true, left, top, right, bottom);
+        }
+
+        public Node(int id, String text, String description, boolean clickable,
+                    boolean focused, boolean selected,
+                    int left, int top, int right, int bottom) {
+            this(id, text, description, clickable, focused, selected, true, true,
+                    left, top, right, bottom);
+        }
+
+        public Node(int id, String text, String description, boolean clickable,
+                    boolean focused, boolean selected, boolean enabled, boolean visible,
+                    int left, int top, int right, int bottom) {
             this.id = id;
             this.text = text == null ? "" : text;
             this.description = description == null ? "" : description;
             this.clickable = clickable;
+            this.focused = focused;
+            this.selected = selected;
+            this.enabled = enabled;
+            this.visible = visible;
             this.left = left;
             this.top = top;
             this.right = right;
@@ -51,6 +73,19 @@ public final class NodeIndex {
         public boolean isClickable() {
             return clickable;
         }
+
+        /** Input focus reported by the accessibility tree; never sent to the model. */
+        public boolean isFocused() {
+            return focused;
+        }
+
+        /** Selection is not focus and never authorizes activation by itself. */
+        public boolean isSelected() {
+            return selected;
+        }
+
+        public boolean isEnabled() { return enabled; }
+        public boolean isVisible() { return visible; }
 
         public int getLeft() { return left; }
         public int getTop() { return top; }
@@ -93,13 +128,37 @@ public final class NodeIndex {
     private final boolean coverageComplete;
     private final boolean staticSensitiveText;
     private final List<int[]> sensitiveRegions;
+    private final int focusNodeId;
+    private final boolean loading;
+    private final boolean error;
+    private final boolean fullscreen;
+    private final boolean boundary;
 
     public NodeIndex(List<Node> nodes) {
-        this(nodes, true, false, new ArrayList<int[]>());
+        this(nodes, true, false, new ArrayList<int[]>(), -1);
     }
 
     public NodeIndex(List<Node> nodes, boolean coverageComplete, boolean staticSensitiveText,
                      List<int[]> sensitiveRegions) {
+        this(nodes, coverageComplete, staticSensitiveText, sensitiveRegions, -1);
+    }
+
+    public NodeIndex(List<Node> nodes, boolean coverageComplete, boolean staticSensitiveText,
+                     List<int[]> sensitiveRegions, int focusNodeId) {
+        this(nodes, coverageComplete, staticSensitiveText, sensitiveRegions, focusNodeId,
+                false, false, false);
+    }
+
+    public NodeIndex(List<Node> nodes, boolean coverageComplete, boolean staticSensitiveText,
+                     List<int[]> sensitiveRegions, int focusNodeId,
+                     boolean loading, boolean error, boolean fullscreen) {
+        this(nodes, coverageComplete, staticSensitiveText, sensitiveRegions, focusNodeId,
+                loading, error, fullscreen, false);
+    }
+
+    public NodeIndex(List<Node> nodes, boolean coverageComplete, boolean staticSensitiveText,
+                     List<int[]> sensitiveRegions, int focusNodeId,
+                     boolean loading, boolean error, boolean fullscreen, boolean boundary) {
         this.nodes = Collections.unmodifiableList(new ArrayList<>(nodes));
         this.coverageComplete = coverageComplete;
         this.staticSensitiveText = staticSensitiveText;
@@ -112,6 +171,11 @@ public final class NodeIndex {
             }
         }
         this.sensitiveRegions = Collections.unmodifiableList(regions);
+        this.focusNodeId = focusNodeId;
+        this.loading = loading;
+        this.error = error;
+        this.fullscreen = fullscreen;
+        this.boundary = boundary;
     }
 
     /** False when the traversal hit its node/visit/time caps: coordinate targets cannot be
@@ -149,6 +213,16 @@ public final class NodeIndex {
         }
         return null;
     }
+
+    /** Local id of the focused clickable node, or -1 when unknown. */
+    public int getFocusNodeId() {
+        return focusNodeId;
+    }
+
+    public boolean isLoading() { return loading; }
+    public boolean hasError() { return error; }
+    public boolean isFullscreen() { return fullscreen; }
+    public boolean isAtBoundary() { return boundary; }
 
     /** Finds the best node for a tap, preferring clickable nodes with matching visible text. */
     public Node findTappable(String text) {

@@ -45,7 +45,9 @@ public class TaskRunnerTest {
             AppSettings.Snapshot config = new AppSettings.Snapshot(configured
                     ? Json.obj("api_base_url", "https://example.org", "api_key", "test",
                             "screen_all_requests", screen) : Json.obj());
-            task = new TaskSession(1L, config, () -> now);
+            // These are the original single-step contract tests. Mode-specific coverage
+            // lives in LoopScenarioTest, so a VIDEO build must not rewrite their fixture.
+            task = new TaskSession(1L, config, () -> now, LoopMode.BASELINE);
             task.budget = new TaskBudget(0);
         }
 

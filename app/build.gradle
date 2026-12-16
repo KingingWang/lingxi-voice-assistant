@@ -7,12 +7,18 @@ android {
     compileSdk 35
     buildToolsVersion '35.0.0'
 
+    def loopMode = (findProperty('LINGXI_LOOP_MODE') ?: 'BASELINE').toString().toUpperCase()
+    if (!['BASELINE', 'SHADOW', 'GUARDED', 'VIDEO'].contains(loopMode)) {
+        throw new GradleException('LINGXI_LOOP_MODE must be BASELINE, SHADOW, GUARDED or VIDEO')
+    }
+
     defaultConfig {
         applicationId 'app.lingxi.assistant'
         minSdk 24
         targetSdk 28
         versionCode 4
         versionName '0.4.0'
+        buildConfigField 'String', 'LOOP_MODE', "\"${loopMode}\""
     }
 
     def signingVars = ['LINGXI_KEYSTORE', 'LINGXI_STORE_PASSWORD', 'LINGXI_KEY_ALIAS', 'LINGXI_KEY_PASSWORD']

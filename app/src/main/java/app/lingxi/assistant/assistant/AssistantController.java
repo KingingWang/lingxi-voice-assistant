@@ -58,7 +58,7 @@ public final class AssistantController {
     private final Map<String, String> directCommands;
     private final FeedbackSink feedback;
     private long speechSequence;
-    private String template, capabilities;
+    private String template, capabilities, guardedPrompt, videoPrompt;
     private TaskSession current;
     private AndroidPort port;
     private boolean closed;
@@ -212,6 +212,9 @@ public final class AssistantController {
             reply = runner.incomplete();
         } finally {
             device.closeScreen();
+            // Only this worker mutates the notebook; clear it after the runner has stopped.
+            task.notebook.clear();
+            task.goal = null;
         }
         complete(task, user, reply);
     }
@@ -252,11 +255,12 @@ public final class AssistantController {
     private synchronized void expire(TaskSession task) {
         if (current != task || task.remaining() > 0) return;
         history.blockRepeat();
-        boolean submitted = task.effect == TaskSession.Effect.SENT;
+        boolean submitted = task.submitted || task.dispatchUnknown
+                || task.effect == TaskSession.Effect.SENT;
         feedback.emit(task.generation, submitted ? FeedbackEvent.Type.UNCONFIRMED
                 : FeedbackEvent.Type.TIMEOUT, "");
         terminate(true);
-        nativeClient.speak(submitted ? "指令已发出，没能确认结果。" : "这次操作时间太长，已经停止。");
+        nativeClient.speak(OutcomePolicy.expiry(task));
         status(task, "操作超时，正在等待唤醒");
     }
 
@@ -335,6 +339,12 @@ public final class AssistantController {
                 if (template == null) template = PromptAssets.read(context.getAssets(), PromptAssets.SYSTEM_PROMPT);
                 if (capabilities == null) capabilities = PromptAssets.read(context.getAssets(),
                         PromptAssets.SHARJECK_CAPABILITIES);
+                if (task.loopMode.guardsActions() && guardedPrompt == null) {
+                    guardedPrompt = PromptAssets.read(context.getAssets(), "prompts/loop_guarded.md");
+                }
+                if (task.loopMode.offersVideoGoal() && videoPrompt == null) {
+                    videoPrompt = PromptAssets.read(context.getAssets(), "prompts/loop_video.md");
+                }
             } catch (IOException e) {
                 throw new IllegalStateException("Prompt assets unavailable", e);
             }
@@ -344,7 +354,10 @@ public final class AssistantController {
                 task.check();
                 previous = history.snapshot(task);
             }
-            return Messages.initial(template, capabilities, () -> InstalledApps.prompt(context),
+            String activeTemplate = template;
+            if (task.loopMode.guardsActions()) activeTemplate += "\n\n" + guardedPrompt;
+            if (task.loopMode.offersVideoGoal()) activeTemplate += "\n\n" + videoPrompt;
+            return Messages.initial(activeTemplate, capabilities, () -> InstalledApps.prompt(context),
                     memory.prompt(), previous, user);
         }
 
@@ -396,6 +409,45 @@ public final class AssistantController {
 
         @Override public void awaitChange(long limitMs) {
             screen.awaitChange(Math.min(limitMs, task.remaining()));
+        }
+
+        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
+            task.check();
+            return screen.currentFacts();
+        }
+
+        @Override public app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
+            task.check();
+            if (!settings.mayShareScreen(task.settings) || task.remaining() < 1800L) {
+                throw new IllegalStateException("capture unavailable");
+            }
+            try {
+                frames.take(Math.min(7000L, task.remaining() - 1500L));
+                return screen.currentFacts();
+            } finally {
+                screen.clearObservation();
+            }
+        }
+
+        @Override public int usedActions() {
+            return task.budget.usedActions();
+        }
+
+        @Override public long remainingMs() {
+            return task.remaining();
+        }
+
+        @Override public long markBeforeAction() {
+            task.check();
+            screen.markExternalAction();
+            return screen.lastActionSequence();
+        }
+
+        @Override public void awaitOutcome(long beforeSequence, long limitMs, boolean searchProbe) {
+            // Guarded actions refresh the marker immediately before dispatch; native search
+            // keeps the marker captured by markBeforeAction(). Use the later monotonic value.
+            long marker = Math.max(beforeSequence, screen.lastActionSequence());
+            screen.awaitChangeSince(marker, Math.min(limitMs, task.remaining()));
         }
 
         @Override public String act(ToolCall call) {

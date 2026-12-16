@@ -16,6 +16,7 @@ import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.llm.ToolSpec;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.safety.CommandSafety;
+import app.lingxi.assistant.screen.ActionFeedback;
 import app.lingxi.assistant.util.Json;
 
 import static app.lingxi.assistant.assistant.TaskSession.Effect;
@@ -41,6 +42,20 @@ final class TaskRunner {
 
         /** Optional visual progress. It never changes routing, tools or model messages. */
         default void progress(FeedbackEvent.Type type, String payload) { }
+
+        /** Dual-loop hooks. Defaults keep the baseline port and existing tests source-compatible. */
+        default app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
+            return null;
+        }
+        default app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
+            return null;
+        }
+        default int usedActions() { return 0; }
+        default long remainingMs() { return Long.MAX_VALUE; }
+        default long markBeforeAction() { return 0L; }
+        default void awaitOutcome(long beforeSequence, long limitMs, boolean searchProbe) {
+            awaitChange(limitMs);
+        }
     }
 
     private final TaskSession task;
@@ -48,9 +63,21 @@ final class TaskRunner {
     private final String user;
     private final Map<String, String> directCommands;
     private final boolean opera, single;
+    private final LoopMode mode;
+    private final VideoSkill videoSkill;
+    private final LoopGuard loopGuard;
+    private long outcomeMarker;
+    private boolean waitHandled;
+    private boolean guardedWait;
 
     TaskRunner(TaskSession task, Port port, String user,
                Map<String, String> directCommands) {
+        this(task, port, user, directCommands, VideoProfiles.production());
+    }
+
+    TaskRunner(TaskSession task, Port port, String user,
+               Map<String, String> directCommands,
+               app.lingxi.assistant.screen.VideoProfile videoProfile) {
         this.task = task;
         this.port = port;
         this.user = user;
@@ -58,6 +85,10 @@ final class TaskRunner {
                 ? Collections.emptyMap() : directCommands;
         opera = ContentRouting.isOperaRequest(user);
         single = IntentRouter.isSingleAction(user);
+        mode = task.loopMode;
+        videoSkill = new VideoSkill(videoProfile);
+        loopGuard = new LoopGuard(task.notebook);
+        if (mode.observes()) task.goal = GoalSpec.fromUser(user);
     }
 
     String run() {
@@ -111,12 +142,19 @@ final class TaskRunner {
             ChatResponse response = port.ask(source);
             task.check();
             if (ExecutionPolicy.containsImageData(response)) return incomplete();
+            source.commitIfValid(response);
             if (!response.hasToolCalls()) {
                 if (task.review && !source.frameReady && task.effect == Effect.SENT) {
+                    if (task.skillEntered) {
+                        // This fixed local receipt is the final answer, not a tool transcript.
+                        task.completed = true;
+                        return OutcomePolicy.finalReply(task, "");
+                    }
                     return incomplete();
                 }
                 String answer = ExecutionPolicy.speech(response.getContent());
                 String finish = response.getFinishReason();
+                if (!answer.isEmpty()) answer = OutcomePolicy.finalReply(task, answer);
                 task.completed = !answer.isEmpty() && (finish.isEmpty() || "stop".equals(finish));
                 if (!task.completed) return incomplete();
                 // The spoken answer is length-limited and may already have had links stripped.
@@ -133,7 +171,15 @@ final class TaskRunner {
             if (task.effect == Effect.REJECTED) return result;
             messages.add(Messages.tool(call, result));
             if (task.visual) {
-                port.awaitChange("sharjeck_execute".equals(call.getName()) ? 3000L : 450L);
+                if (!waitHandled) {
+                    long limit = "sharjeck_execute".equals(call.getName()) ? 3000L : 450L;
+                    if (guardedWait) {
+                        port.awaitOutcome(outcomeMarker, limit,
+                                "sharjeck_execute".equals(call.getName()));
+                    } else {
+                        port.awaitChange(limit);
+                    }
+                }
                 port.releaseFrame(false);
             }
         }
@@ -166,6 +212,9 @@ final class TaskRunner {
         private final Map<String, McpTool> remote;
         private List<ToolSpec> offered = Collections.emptyList();
         private boolean frameReady;
+        private TaskNotebook.ReviewCandidate reviewCandidate;
+        private OutcomePolicy.Evidence candidateEvidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
+        private String candidatePageKey = "";
 
         TurnRequest(List<Map<String, Object>> prefix, Map<String, McpTool> remote) {
             this.prefix = prefix;
@@ -175,10 +224,28 @@ final class TaskRunner {
         @Override public ChatClient.Request prepare() {
             task.check();
             frameReady = false;
+            reviewCandidate = null;
+            candidateEvidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
+            candidatePageKey = "";
             if (!task.visual) return build(null);
             try {
                 Map<String, Object> metadata = new LinkedHashMap<>(port.observe());
                 task.check();
+                if (mode.observes()) {
+                    app.lingxi.assistant.screen.ScreenFacts facts = port.currentFacts(task.goal);
+                    if (mode == LoopMode.SHADOW && task.goal != null && !task.skillEntered) {
+                        // Decision is intentionally discarded: no request, action or wait changes.
+                        videoSkill.next(task.goal, facts, task.notebook);
+                    }
+                    if (mode.guardsActions()) {
+                        reviewCandidate = task.notebook.prepareReview(facts);
+                        if (task.skillEntered) candidateEvidence = videoSkill.evidence(task.goal, facts);
+                        if (facts != null) candidatePageKey = facts.pageKey();
+                        if (facts != null && (reviewCandidate != null || task.submitted)) {
+                            metadata.put("loop", loopMetadata(facts));
+                        }
+                    }
+                }
                 Object image = metadata.remove("image");
                 if (!(image instanceof String) || ((String) image).isEmpty()) return unavailableFrame();
                 frameReady = true;
@@ -209,8 +276,59 @@ final class TaskRunner {
         private ChatClient.Request unavailableFrame() {
             task.check();
             frameReady = false;
+            reviewCandidate = null;
+            candidateEvidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
+            candidatePageKey = "";
+            if (task.skillEntered) task.evidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
             port.releaseFrame(false);
             return build(Messages.text("user", "本轮截图不可用，不得声称已看到最新画面。"));
+        }
+
+        private Map<String, Object> loopMetadata(app.lingxi.assistant.screen.ScreenFacts facts) {
+            Map<String, Object> loop = new LinkedHashMap<>();
+            loop.put("v", 1);
+            loop.put("stage", facts.page().name());
+            if (reviewCandidate != null) loop.put("change", reviewCandidate.change().name());
+            if (task.skillEntered) {
+                Map<String, Object> evidence = new LinkedHashMap<>();
+                evidence.put("target", candidateEvidence.target.name());
+                evidence.put("detail", candidateEvidence.detail.name());
+                evidence.put("fullscreen", candidateEvidence.fullscreen.name());
+                evidence.put("playing", candidateEvidence.playing.name());
+                loop.put("evidence", evidence);
+            }
+            loop.put("remaining_actions", Math.max(0,
+                    TaskBudget.MAX_SCREEN_ACTIONS - port.usedActions()));
+            loop.put("remaining_ms", Math.min(99_999L, port.remainingMs()));
+            loop.put("review_only", task.confirmationOnly || task.reviewOnly);
+            return loop;
+        }
+
+        void commitIfValid(ChatResponse response) {
+            boolean valid = false;
+            if (!response.hasToolCalls()) {
+                String finish = response.getFinishReason();
+                valid = finish.isEmpty() || "stop".equals(finish);
+            } else if (!task.confirmationOnly) {
+                valid = ExecutionPolicy.valid(response, offered);
+            }
+            if (!valid) return;
+            if (reviewCandidate == null) {
+                if (task.skillEntered && frameReady) {
+                    task.evidence = candidateEvidence;
+                    task.notebook.recordEvidence(candidateEvidence);
+                    task.notebook.recordPage(candidatePageKey);
+                }
+                return;
+            }
+            if (task.notebook.commitReview(reviewCandidate)) {
+                if (task.skillEntered) {
+                    task.evidence = candidateEvidence;
+                    task.notebook.recordEvidence(candidateEvidence);
+                    task.notebook.recordPage(reviewCandidate.pageKey());
+                }
+            }
+            reviewCandidate = null;
         }
 
         private ChatClient.Request build(Map<String, Object> tail) {
@@ -228,17 +346,29 @@ final class TaskRunner {
     private List<ToolSpec> tools(Map<String, McpTool> remote, boolean frameReady) {
         if (task.confirmationOnly) return Collections.emptyList();
         List<ToolSpec> offered = new ArrayList<>();
+        if (mode.offersVideoGoal() && frameReady && task.goal != null && !task.skillEntered
+                && !task.reviewOnly && videoSkill.next(task.goal,
+                port.currentFacts(task.goal), task.notebook).kind
+                == VideoSkill.Decision.Kind.TAP_NODE) {
+            offered.add(ToolSchemas.videoNavigation());
+        }
         for (ToolSpec tool : ToolSchemas.baseTools()) {
             String name = tool.getName();
             if ("sharjeck_execute".equals(name)) {
-                if (remote.isEmpty() && IntentRouter.allowsNative(user) && task.nativeCalls < 2
+                boolean goalSearched = mode == LoopMode.VIDEO && task.goal != null
+                        && task.nativeCalls > 0;
+                boolean homeRetry = goalSearched
+                        && videoSkill.canRepeatSearch(port.currentFacts(task.goal));
+                if ((!goalSearched || homeRetry) && remote.isEmpty()
+                        && IntentRouter.allowsNative(user) && task.nativeCalls < 2
                         && (task.effect == Effect.NONE || (frameReady && !task.search.isEmpty()))) {
                     offered.add(tool);
                 }
             } else if ("memory_save".equals(name)) {
                 if (IntentRouter.wantsMemory(user) && task.effect == Effect.NONE) offered.add(tool);
             } else if (frameReady && name.startsWith("screen_")) {
-                offered.add(tool);
+                // A goal task must not bypass its uniqueness and loop guards with atomic tools.
+                if (!(mode == LoopMode.VIDEO && task.goal != null)) offered.add(tool);
             } else if ("weather_query".equals(name) || "news_query".equals(name)) {
                 offered.add(tool);
             }
@@ -249,6 +379,9 @@ final class TaskRunner {
 
     private String execute(ToolCall call, McpTool remote) throws IOException {
         task.check();
+        waitHandled = false;
+        guardedWait = false;
+        outcomeMarker = 0L;
         String name = call.getName();
         String text = call.argumentString("text");
         if ("sharjeck_execute".equals(name)) {
@@ -258,6 +391,12 @@ final class TaskRunner {
             if (task.nativeCalls > 0 && (!observe || !task.search.equals(text) || single)) {
                 return reject("已停止重复操作。");
             }
+            if (task.nativeCalls > 0 && mode == LoopMode.VIDEO && task.goal != null
+                    && !videoSkill.canRepeatSearch(port.currentFacts(task.goal))) {
+                return reject("已停止重复操作。");
+            }
+            outcomeMarker = port.markBeforeAction();
+            guardedWait = observe && mode.guardsActions();
             String result = sendOnce(text);
             if (!result.isEmpty()) return result;
             if (!observe) return null;
@@ -308,8 +447,71 @@ final class TaskRunner {
             task.result(Effect.SENT, result);
             return result;
         }
+        if ("screen_navigate".equals(name)) {
+            GoalSpec goal = GoalSpec.fromCall(call, user, task.search);
+            if (goal == null || task.skillEntered || !frameEligible(goal)) {
+                return reject("当前画面不能安全执行这个目标。");
+            }
+            task.skillEntered = true;
+            task.goal = goal;
+            port.extend();
+            GoalExecutor.Result result = new GoalExecutor(task, port, videoSkill).run(goal);
+            waitHandled = true;
+            task.review = true;
+            task.reviewAnnounced = false;
+            task.reviewOnly = result.reviewOnly;
+            task.confirmationOnly = result.reviewOnly;
+            if (result.kind == GoalExecutor.Result.Kind.BLOCKED) {
+                task.outcome = FeedbackEvent.Type.REJECTED;
+                task.effect = Effect.REJECTED;
+            } else if (result.kind == GoalExecutor.Result.Kind.UNKNOWN) {
+                task.effect = Effect.UNKNOWN;
+            } else if (result.submitted > 0) {
+                task.result(Effect.SENT, "已发送" + result.submitted + "次屏幕操作，结果未核实。");
+            }
+            return result.toolReply();
+        }
         task.effect = Effect.UNKNOWN;
-        String result = port.act(call);
+        app.lingxi.assistant.screen.ScreenFacts before = mode.guardsActions()
+                ? port.currentFacts(task.goal) : null;
+        int stepId = 0;
+        if (mode.guardsActions()) {
+            String target = logicalTarget(call, before);
+            String page = before == null ? "" : before.pageKey();
+            if (loopGuard.beforeAction(page, target, name) != TaskNotebook.Gate.ALLOW) {
+                task.confirmationOnly = true;
+                task.reviewOnly = true;
+                return "未执行，已停止重复操作。";
+            }
+            stepId = task.notebook.nextStepId();
+            if (!task.notebook.recordAction(page, target, name, "")) {
+                task.confirmationOnly = true;
+                return "未执行，已停止重复操作。";
+            }
+            task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.IN_FLIGHT);
+            outcomeMarker = port.markBeforeAction();
+            guardedWait = true;
+        }
+        String result;
+        try {
+            result = port.act(call);
+            task.submitted = true;
+            if (stepId > 0) task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.SENT);
+        } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
+            throw stopped;
+        } catch (RuntimeException uncertain) {
+            if (stepId > 0) {
+                task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.UNKNOWN);
+                task.dispatchUnknown = true;
+            }
+            throw uncertain;
+        }
+        if (stepId > 0 && before != null) {
+            ActionFeedback.ChangeType changeType = "screen_tap".equals(name)
+                    ? ActionFeedback.ChangeType.TAP : "screen_swipe".equals(name)
+                    ? ActionFeedback.ChangeType.SWIPE : ActionFeedback.ChangeType.KEY;
+            task.notebook.pendingReview(stepId, before, changeType);
+        }
         String action = "screen_tap".equals(name) ? "点击" : "screen_swipe".equals(name) ? "滑动" : "按键";
         task.result(Effect.SENT, "已发送" + action + "操作，结果未核实。");
         task.search = "";
@@ -321,7 +523,7 @@ final class TaskRunner {
     }
 
     private String informationFallback(String label) {
-        if (task.effect != Effect.NONE || task.nativeCalls > 0
+        if (task.submitted || task.effect != Effect.NONE || task.nativeCalls > 0
                 || !IntentRouter.allowsNative(user)) {
             return label + "服务暂不可用。";
         }
@@ -341,11 +543,21 @@ final class TaskRunner {
         task.check();
         task.effect = Effect.UNKNOWN;
         task.nativeCalls++;
-        if (!port.send(command)) {
+        boolean delivered;
+        try {
+            delivered = port.send(command);
+        } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
+            throw stopped;
+        } catch (RuntimeException uncertain) {
+            if (mode.guardsActions()) task.dispatchUnknown = true;
+            throw uncertain;
+        }
+        if (!delivered) {
             task.outcome = FeedbackEvent.Type.FAILED;
             task.effect = Effect.REJECTED;
             return "指令没有发出，请检查语音服务。";
         }
+        task.submitted = true;
         task.result(Effect.SENT, "指令已发送给夏杰，执行结果未核实。");
         return "";
     }
@@ -364,11 +576,39 @@ final class TaskRunner {
     }
 
     String incomplete() {
-        if (task.effect == Effect.SENT) return "指令已发出，但没能确认结果。";
-        if (task.effect == Effect.VERIFIED) return "已记住您的偏好。";
-        if (!task.informationSpeech().isEmpty()) return task.informationSpeech();
-        if (task.effect == Effect.INFO) return "信息已经查到，但没能整理成播报。";
-        task.outcome = FeedbackEvent.Type.FAILED;
-        return "这次没能完成，请换个说法再试。";
+        return OutcomePolicy.incomplete(task);
+    }
+
+    private boolean frameEligible(GoalSpec goal) {
+        if (!mode.offersVideoGoal() || task.confirmationOnly || task.reviewOnly) return false;
+        return videoSkill.next(goal, port.currentFacts(goal), task.notebook).kind
+                == VideoSkill.Decision.Kind.TAP_NODE;
+    }
+
+    private String logicalTarget(ToolCall call,
+                                 app.lingxi.assistant.screen.ScreenFacts facts) {
+        if ("screen_tap".equals(call.getName()) && call.argumentString("node_id") != null
+                && facts != null) {
+            int id;
+            try {
+                id = Integer.parseInt(call.argumentString("node_id"));
+            } catch (NumberFormatException ignored) {
+                return "invalid";
+            }
+            for (app.lingxi.assistant.screen.ScreenFacts.Candidate candidate : facts.candidates()) {
+                if (candidate.nodeId() == id) {
+                    String label = GoalSpec.normalizeTitle(candidate.text() + candidate.description());
+                    return label.isEmpty() ? "blank" : Integer.toHexString(label.hashCode());
+                }
+            }
+            return "missing";
+        }
+        if (call.getArguments().get("x") instanceof Number
+                && call.getArguments().get("y") instanceof Number) {
+            int x = ((Number) call.getArguments().get("x")).intValue() / 20;
+            int y = ((Number) call.getArguments().get("y")).intValue() / 20;
+            return "point:" + x + ":" + y;
+        }
+        return call.argumentString("key") == null ? call.getName() : call.argumentString("key");
     }
 }

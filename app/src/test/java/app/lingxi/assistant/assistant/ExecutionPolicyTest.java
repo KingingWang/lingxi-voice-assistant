@@ -31,4 +31,21 @@ public class ExecutionPolicyTest {
         assertFalse(ExecutionPolicy.valid(new ChatResponse("", Collections.singletonList(call),
                 "tool_calls"), ToolSchemas.baseTools()));
     }
+
+    @Test public void validatesVideoArgumentsAgainAtExecutionBoundary() {
+        ToolCall valid = new ToolCall("v", "screen_navigate", Json.obj(
+                "goal", "PLAY_FULLSCREEN", "title", "西游记", "content_type", "TV_SERIES"));
+        ChatResponse response = new ChatResponse("", Collections.singletonList(valid), "tool_calls");
+        assertTrue(ExecutionPolicy.valid(response,
+                Collections.singletonList(ToolSchemas.videoNavigation())));
+        assertNotNull(GoalSpec.fromCall(valid, "找电视剧西游记全屏播放", ""));
+        ToolCall forged = new ToolCall("v", "screen_navigate", Json.obj(
+                "goal", "PLAY_FULLSCREEN", "title", "西游记后传", "content_type", "TV_SERIES"));
+        assertNull(GoalSpec.fromCall(forged, "找电视剧西游记全屏播放", ""));
+        ToolCall array = new ToolCall("v", "screen_navigate", Json.obj(
+                "goal", "PLAY_FULLSCREEN", "title", "西游记", "content_type", "TV_SERIES",
+                "steps", Collections.singletonList("tap")));
+        assertFalse(ExecutionPolicy.valid(new ChatResponse("", Collections.singletonList(array),
+                "tool_calls"), Collections.singletonList(ToolSchemas.videoNavigation())));
+    }
 }

@@ -73,6 +73,20 @@ final class ToolSchemas {
         return tools;
     }
 
+    static ToolSpec videoNavigation() {
+        Map<String, Object> properties = Json.obj();
+        Map<String, Object> goal = schema("string", "唯一支持的影视目标");
+        goal.put("enum", Collections.singletonList("PLAY_FULLSCREEN"));
+        Map<String, Object> type = schema("string", "用户原话明确给出的内容类型");
+        type.put("enum", Arrays.asList("TV_SERIES", "MOVIE"));
+        properties.put("goal", goal);
+        properties.put("title", schema("string", "当前用户原话中的精确片名，1到60个字符"));
+        properties.put("content_type", type);
+        return new ToolSpec("screen_navigate",
+                "在已适配的唯一影视结果或详情页执行受控短流程；不接受脚本或自定义步骤。",
+                object(properties, "goal", "title", "content_type"), true);
+    }
+
     private static Map<String, Object> schema(String type, String description) {
         return Json.obj("type", type, "description", description);
     }
