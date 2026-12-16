@@ -28,27 +28,35 @@ final class TaskRunner {
         void observe(List<Map<String, Object>> messages);
         void awaitChange(long limitMs);
         String act(ToolCall call);
+        String weather(String day) throws IOException;
+        String news(String category) throws IOException;
     }
 
+    private static final int MAX_HISTORY_TOOL_CHARS = 3_000;
     private final TaskSession task;
     private final Port port;
     private final String user;
+    private final Map<String, String> directCommands;
     private final boolean opera, single, visualAllowed;
 
-    TaskRunner(TaskSession task, Port port, String user) {
+    TaskRunner(TaskSession task, Port port, String user,
+               Map<String, String> directCommands) {
         this.task = task;
         this.port = port;
         this.user = user;
+        this.directCommands = directCommands == null
+                ? Collections.emptyMap() : directCommands;
         opera = ContentRouting.isOperaRequest(user);
         single = IntentRouter.isSingleAction(user);
         visualAllowed = task.settings.screenEnabled && IntentRouter.isVisualRequest(user);
     }
 
     String run() {
+        task.transcript.add(Messages.text("user", user));
         task.check();
         if (IntentRouter.isCancel(user)) return "好的，已停止。";
         if (CommandSafety.isBlocked(user)) return "这个操作我不能执行。";
-        String fast = IntentRouter.fastCommand(user, task.settings.favorites);
+        String fast = IntentRouter.fastCommand(user, task.settings.favorites, directCommands);
         if (!fast.isEmpty()) return sendOnce(fast);
         if (!task.settings.configured()) return unavailable();
         task.visual = opera || IntentRouter.needsInitialVisual(user);
@@ -82,7 +90,13 @@ final class TaskRunner {
             if (!ExecutionPolicy.valid(response, offered)) return incomplete();
             ToolCall call = response.getToolCalls().get(0);
             messages.add(Messages.assistant(response));
+            task.nativeToolNote = "";
             String result = execute(call, remote.get(call.getName()));
+            if (task.effect != Effect.REJECTED) {
+                task.transcript.add(Messages.assistant(response));
+                task.transcript.add(Messages.tool(call, result == null
+                        ? nativeToolResult() : historyResult(result)));
+            }
             if (result == null) return ""; // native app owns speech
             if (task.effect == Effect.REJECTED) return result;
             messages.add(Messages.tool(call, result));
@@ -102,6 +116,8 @@ final class TaskRunner {
                 if (IntentRouter.wantsMemory(user) && task.effect == Effect.NONE) offered.add(tool);
             } else if (visualAllowed && ("screen_observe".equals(name)
                     || (task.visual && IntentRouter.mayActOnScreen(user)))) {
+                offered.add(tool);
+            } else if ("weather_query".equals(name) || "news_query".equals(name)) {
                 offered.add(tool);
             }
         }
@@ -141,6 +157,28 @@ final class TaskRunner {
             task.confirmationOnly = true;
             return "已记住这条长期偏好。";
         }
+        if ("weather_query".equals(name)) {
+            try {
+                String result = port.weather(call.argumentString("day"));
+                task.effect = Effect.INFO;
+                task.informationSpeech = ExecutionPolicy.speech(result);
+                return result;
+            } catch (IOException error) {
+                task.check();
+                return informationFallback("天气");
+            }
+        }
+        if ("news_query".equals(name)) {
+            try {
+                String result = port.news(call.argumentString("category"));
+                task.effect = Effect.INFO;
+                task.informationSpeech = ExecutionPolicy.speech(result);
+                return result;
+            } catch (IOException error) {
+                task.check();
+                return informationFallback("新闻");
+            }
+        }
         if (remote != null) {
             if (!ToolSafety.areMcpArgumentsAllowed(Json.write(call.getArguments()))
                     || !task.budget.tryMcpCall(task.clock.getAsLong())) {
@@ -158,6 +196,27 @@ final class TaskRunner {
         task.search = "";
         task.confirmationOnly = single;
         return result + "；请根据新画面复核，不能确认时不要声称完成。";
+    }
+
+    private String informationFallback(String label) {
+        if (task.effect != Effect.NONE || task.nativeCalls > 0
+                || !IntentRouter.allowsNative(user)) {
+            return label + "服务暂不可用。";
+        }
+        String result = sendOnce(user);
+        if (!result.isEmpty()) return result;
+        task.nativeToolNote = "直接查询失败，已把用户原话交给夏杰处理。";
+        return null;
+    }
+
+    private String nativeToolResult() {
+        return task.nativeToolNote.isEmpty()
+                ? "指令已发送给夏杰，执行结果未核实。" : task.nativeToolNote;
+    }
+
+    private static String historyResult(String result) {
+        return result.length() <= MAX_HISTORY_TOOL_CHARS
+                ? result : result.substring(0, MAX_HISTORY_TOOL_CHARS);
     }
 
     private String sendOnce(String command) {
@@ -190,6 +249,10 @@ final class TaskRunner {
     String incomplete() {
         if (task.effect == Effect.SENT) return "指令已发出，但没能确认结果。";
         if (task.effect == Effect.VERIFIED) return "已记住您的偏好。";
+        if (task.effect == Effect.INFO && !task.informationSpeech.isEmpty()) {
+            return task.informationSpeech;
+        }
+        if (task.effect == Effect.INFO) return "信息已经查到，但没能整理成播报。";
         return "这次没能完成，请换个说法再试。";
     }
 }

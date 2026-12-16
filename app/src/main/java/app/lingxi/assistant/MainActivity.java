@@ -33,6 +33,7 @@ import app.lingxi.assistant.wake.WakeService;
  */
 public final class MainActivity extends Activity {
     private static final int REQUEST_RECORD_AUDIO = 100;
+    private static final int REQUEST_COARSE_LOCATION = 101;
 
     private AppSettings settings;
 
@@ -46,6 +47,7 @@ public final class MainActivity extends Activity {
     private Button diagnosticsButton;
     private Button settingsButton;
     private boolean permissionAsked;
+    private boolean locationPermissionAsked;
     private int lastFocusedId = View.NO_ID;
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
@@ -96,6 +98,7 @@ public final class MainActivity extends Activity {
         updateHomeStatus();
         if (hasMicrophonePermission()) {
             WakeService.start(this);
+            requestLocationIfNeeded();
         } else if (!permissionAsked) {
             permissionAsked = true;
             requestPermissions(
@@ -114,8 +117,16 @@ public final class MainActivity extends Activity {
         if (requestCode != REQUEST_RECORD_AUDIO) return;
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             WakeService.start(this);
+            requestLocationIfNeeded();
         }
         updateHomeStatus();
+    }
+
+    private void requestLocationIfNeeded() {
+        if (locationPermissionAsked || hasLocationPermission()) return;
+        locationPermissionAsked = true;
+        requestPermissions(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION},
+                REQUEST_COARSE_LOCATION);
     }
 
     @Override public void onBackPressed() {
@@ -249,6 +260,11 @@ public final class MainActivity extends Activity {
 
     private boolean hasMicrophonePermission() {
         return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
     }
 }

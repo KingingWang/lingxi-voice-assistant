@@ -16,6 +16,10 @@ public final class IntentRouterTest {
         return favorites;
     }
 
+    private static Map<String, String> directCommands() {
+        return DirectCommandWhitelist.parse(PromptTestFiles.read(DirectCommandWhitelist.ASSET));
+    }
+
     @Test public void recognizesStandaloneCancelPhrasesOnly() {
         assertTrue(IntentRouter.isCancel("算了"));
         assertTrue(IntentRouter.isCancel("算了吧"));
@@ -29,25 +33,40 @@ public final class IntentRouterTest {
     }
 
     @Test public void fastCommandCoversOnlyBasicControls() {
-        assertEquals("暂停", IntentRouter.fastCommand("暂停", favorites()));
-        assertEquals("暂停", IntentRouter.fastCommand("帮我暂停一下", favorites()));
-        assertEquals("暂停", IntentRouter.fastCommand("能不能暂停", favorites()));
-        assertEquals("继续播放", IntentRouter.fastCommand("继续播放", favorites()));
-        assertEquals("返回", IntentRouter.fastCommand("返回", favorites()));
-        assertEquals("主页", IntentRouter.fastCommand("回主页", favorites()));
-        assertEquals("", IntentRouter.fastCommand("不要暂停", favorites()));
-        assertEquals("", IntentRouter.fastCommand("暂停吗", favorites()));
-        assertEquals("", IntentRouter.fastCommand("怎么返回", favorites()));
-        assertEquals("", IntentRouter.fastCommand("暂停然后换台", favorites()));
-        assertEquals("", IntentRouter.fastCommand("播放西游记", favorites()));
+        Map<String, String> direct = directCommands();
+        assertEquals("暂停", IntentRouter.fastCommand("暂停", favorites(), direct));
+        assertEquals("暂停", IntentRouter.fastCommand("帮我暂停一下", favorites(), direct));
+        assertEquals("暂停", IntentRouter.fastCommand("能不能暂停", favorites(), direct));
+        assertEquals("继续播放", IntentRouter.fastCommand("继续播放", favorites(), direct));
+        assertEquals("返回", IntentRouter.fastCommand("返回", favorites(), direct));
+        assertEquals("主页", IntentRouter.fastCommand("回主页", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("不要暂停", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("暂停吗", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("怎么返回", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("暂停然后换台", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("播放西游记", favorites(), direct));
+    }
+
+    @Test public void editableWhitelistAddsMediaAndVolumeControls() {
+        Map<String, String> direct = directCommands();
+        for (String command : new String[]{"上一首", "下一首", "暂停", "继续放", "继续播放",
+                "音量调大", "音量调小", "音量大一点", "音量小一点"}) {
+            assertEquals(command, IntentRouter.fastCommand(command, favorites(), direct));
+        }
+        assertEquals("上一首", IntentRouter.fastCommand("帮我上一首", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("上一首吗", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("不要上一首", favorites(), direct));
     }
 
     @Test public void fastCommandUsesConfiguredFavorites() {
-        assertEquals("播放中央一台", IntentRouter.fastCommand("打开新闻台", favorites()));
-        assertEquals("播放中央一台", IntentRouter.fastCommand("新闻台", favorites()));
-        assertEquals("播放中央一台", IntentRouter.fastCommand("我想看新闻台", favorites()));
-        assertEquals("", IntentRouter.fastCommand("打开新闻台", null));
-        assertEquals("", IntentRouter.fastCommand("别打开新闻台", favorites()));
+        Map<String, String> direct = directCommands();
+        assertEquals("播放中央一台",
+                IntentRouter.fastCommand("打开新闻台", favorites(), direct));
+        assertEquals("播放中央一台", IntentRouter.fastCommand("新闻台", favorites(), direct));
+        assertEquals("播放中央一台",
+                IntentRouter.fastCommand("我想看新闻台", favorites(), direct));
+        assertEquals("", IntentRouter.fastCommand("打开新闻台", null, direct));
+        assertEquals("", IntentRouter.fastCommand("别打开新闻台", favorites(), direct));
     }
 
     @Test public void allowsNativeUsesPositiveListAndRejectsQuestions() {

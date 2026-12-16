@@ -101,7 +101,8 @@ final class IntentRouter {
      * Returns the canonical Sharjeck command, or an empty string when the utterance is
      * not an exact, negation-free, question-free match.
      */
-    static String fastCommand(String text, Map<String, String> favorites) {
+    static String fastCommand(String text, Map<String, String> favorites,
+                              Map<String, String> directCommands) {
         String raw = CommandSafety.normalize(text);
         if (raw.isEmpty() || isInformationQuestion(text) || isCancel(text)) {
             return "";
@@ -110,37 +111,11 @@ final class IntentRouter {
             return "";
         }
         String core = stripPolite(raw);
-        switch (core) {
-            case "暂停":
-            case "暂停一下":
-            case "暂停播放":
-            case "先暂停":
-                return "暂停";
-            case "继续":
-            case "继续播放":
-            case "继续放":
-            case "继续看":
-            case "接着播放":
-            case "接着放":
-                return "继续播放";
-            case "返回":
-            case "退回":
-            case "返回上一页":
-            case "返回上一级":
-                return "返回";
-            case "主页":
-            case "首页":
-            case "回主页":
-            case "回首页":
-            case "回桌面":
-            case "回到主页":
-            case "回到首页":
-            case "回到桌面":
-            case "返回主页":
-            case "返回桌面":
-                return "主页";
-            default:
-                break;
+        if (directCommands != null) {
+            String direct = directCommands.get(core);
+            if (direct != null) {
+                return direct;
+            }
         }
         if (favorites != null) {
             for (Map.Entry<String, String> entry : favorites.entrySet()) {

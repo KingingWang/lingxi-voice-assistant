@@ -10,6 +10,7 @@ import android.view.WindowManager;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -20,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import app.lingxi.assistant.config.AppSettings;
 import app.lingxi.assistant.config.ConversationHistory;
 import app.lingxi.assistant.config.MemoryStore;
+import app.lingxi.assistant.info.InformationServices;
 import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.llm.ChatResponse;
@@ -48,6 +50,8 @@ public final class AssistantController {
     private final SharjeckClient nativeClient;
     private final ConversationHistory history = new ConversationHistory();
     private final RemoteTools tools = new RemoteTools();
+    private final InformationServices information;
+    private final Map<String, String> directCommands;
     private String scope = "";
     private long lastTurn;
     private String template, capabilities;
@@ -60,6 +64,15 @@ public final class AssistantController {
         this.listener = listener;
         settings = new AppSettings(context);
         nativeClient = new SharjeckClient(context);
+        information = new InformationServices(context);
+        Map<String, String> commands = Collections.emptyMap();
+        try {
+            commands = DirectCommandWhitelist.load(context.getAssets());
+        } catch (IOException | IllegalArgumentException error) {
+            Log.e(TAG, "direct command whitelist unavailable: "
+                    + error.getClass().getSimpleName());
+        }
+        directCommands = commands;
     }
 
     public synchronized long beginWake() {
@@ -120,7 +133,7 @@ public final class AssistantController {
     }
 
     private void run(TaskSession task, AndroidPort device, String user) {
-        TaskRunner runner = new TaskRunner(task, device, user);
+        TaskRunner runner = new TaskRunner(task, device, user, directCommands);
         String reply;
         try {
             reply = runner.run();
@@ -145,7 +158,9 @@ public final class AssistantController {
         boolean delivered = reply.isEmpty() || nativeClient.speak(reply);
         if (delivered && task.effect != TaskSession.Effect.REJECTED && !IntentRouter.isCancel(user)) {
             prepareHistory(task);
-            history.add(user, reply.isEmpty() ? "指令已发送，结果未核实" : reply);
+            task.transcript.add(Messages.text("assistant",
+                    reply.isEmpty() ? "指令已发送，结果未核实" : reply));
+            history.add(task.transcript);
             lastTurn = task.clock.getAsLong();
         }
         status(task, delivered ? "正在等待唤醒" : "播报不可用，请检查语音服务");
@@ -238,10 +253,19 @@ public final class AssistantController {
             synchronized (AssistantController.this) {
                 task.check();
                 prepareHistory(task);
-                for (ConversationHistory.Turn turn : history.snapshot()) {
-                    messages.add(Messages.text("user", turn.user));
-                    messages.add(Messages.text("assistant", turn.assistant));
+                int historyMessages = 0;
+                int historyToolResults = 0;
+                List<ConversationHistory.Turn> turns = history.snapshot();
+                for (ConversationHistory.Turn turn : turns) {
+                    messages.addAll(turn.messages);
+                    historyMessages += turn.messages.size();
+                    for (Map<String, Object> message : turn.messages) {
+                        if ("tool".equals(message.get("role"))) historyToolResults++;
+                    }
                 }
+                Log.i(TAG, "history turns=" + turns.size()
+                        + "; messages=" + historyMessages
+                        + "; toolResults=" + historyToolResults);
             }
             messages.add(Messages.text("user", user));
             return messages;
@@ -305,8 +329,44 @@ public final class AssistantController {
             }
         }
 
+        @Override public String weather(String day) throws IOException {
+            task.check();
+            try {
+                String result = information.weather(day, task.token,
+                        Math.min(8_000L, task.remaining()));
+                Log.i(TAG, "direct weather source=" + information.lastWeatherSource()
+                        + "; resultChars=" + result.length());
+                return result;
+            } catch (IOException error) {
+                Log.w(TAG, "direct weather unavailable: "
+                        + error.getClass().getSimpleName() + "; reason=" + safeReason(error));
+                throw error;
+            }
+        }
+
+        @Override public String news(String category) throws IOException {
+            task.check();
+            try {
+                String result = information.news(category, task.token,
+                        Math.min(6_000L, task.remaining()));
+                Log.i(TAG, "direct news category=" + (category == null ? "latest" : category)
+                        + "; resultChars=" + result.length());
+                return result;
+            } catch (IOException error) {
+                Log.w(TAG, "direct news unavailable: "
+                        + error.getClass().getSimpleName() + "; reason=" + safeReason(error));
+                throw error;
+            }
+        }
+
         private double number(ToolCall call, String name) {
             return ((Number) call.getArguments().get(name)).doubleValue();
         }
+    }
+
+    private static String safeReason(IOException error) {
+        String reason = error.getMessage() == null ? "" : error.getMessage()
+                .replaceAll("\\s+", " ").trim();
+        return reason.length() <= 80 ? reason : reason.substring(0, 80);
     }
 }

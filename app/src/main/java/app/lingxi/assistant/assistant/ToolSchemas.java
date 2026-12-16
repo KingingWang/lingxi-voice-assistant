@@ -57,6 +57,24 @@ final class ToolSchemas {
         tools.add(new ToolSpec("memory_save",
                 "仅保存长期偏好；一次性请求、密码和敏感信息不得保存。",
                 object(memoryProps, "text")));
+
+        Map<String, Object> weatherProps = Json.obj();
+        Map<String, Object> weatherDay = schema("string",
+                "要查询的日期；省略表示今天。只查询当前定位，不支持指定城市");
+        weatherDay.put("enum", Arrays.asList("today", "tomorrow", "day_after_tomorrow"));
+        weatherProps.put("day", weatherDay);
+        tools.add(new ToolSpec("weather_query",
+                "直接查询当前定位的天气并返回可播报的中文文字。用户明确指定其他城市时不要使用。",
+                object(weatherProps)));
+
+        Map<String, Object> newsProps = Json.obj();
+        Map<String, Object> newsCategory = schema("string", "新闻类别；省略表示最近新闻");
+        newsCategory.put("enum", Arrays.asList("latest", "important", "society",
+                "finance", "world"));
+        newsProps.put("category", newsCategory);
+        tools.add(new ToolSpec("news_query",
+                "直接查询中新网最新新闻，返回三到五条标题、发布时间和链接。",
+                object(newsProps)));
         return tools;
     }
 

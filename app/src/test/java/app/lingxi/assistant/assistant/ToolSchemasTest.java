@@ -17,6 +17,8 @@ public class ToolSchemasTest {
         assertTrue(names.toString().contains("sharjeck_execute"));
         assertTrue(names.toString().contains("screen_tap"));
         assertTrue(names.toString().contains("memory_save"));
+        assertTrue(names.toString().contains("weather_query"));
+        assertTrue(names.toString().contains("news_query"));
         assertFalse(names.toString().contains("wifi"));
         assertFalse(names.toString().contains("bluetooth"));
     }

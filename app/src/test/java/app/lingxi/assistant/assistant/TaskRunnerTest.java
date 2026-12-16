@@ -23,7 +23,9 @@ public class TaskRunnerTest {
         final TaskSession task;
         final List<String> sent = new ArrayList<>();
         int screens, actions, saves, requests, discovery;
-        ChatResponse response;
+        int weatherCalls, newsCalls;
+        ChatResponse response, finalResponse;
+        IOException weatherError, newsError;
         boolean repeat, late;
         long now;
 
@@ -36,7 +38,8 @@ public class TaskRunnerTest {
         }
 
         String run(String user) {
-            return new TaskRunner(task, this, user).run();
+            return new TaskRunner(task, this, user, DirectCommandWhitelist.parse(
+                    PromptTestFiles.read(DirectCommandWhitelist.ASSET))).run();
         }
 
         @Override public boolean send(String command) { sent.add(command); return true; }
@@ -50,10 +53,21 @@ public class TaskRunnerTest {
         }
         @Override public void observe(List<Map<String, Object>> messages) { screens++; }
         @Override public String act(ToolCall call) { actions++; return "已点击"; }
+        @Override public String weather(String day) throws IOException {
+            weatherCalls++;
+            if (weatherError != null) throw weatherError;
+            return "测试市今天晴，最高8℃，最低1℃。";
+        }
+        @Override public String news(String category) throws IOException {
+            newsCalls++;
+            if (newsError != null) throw newsError;
+            return "最近新闻（中新网）：\n1. 测试新闻（12月16日 10:30）";
+        }
         @Override public ChatResponse ask(List<Map<String, Object>> messages,
                                            List<ToolSpec> tools) throws IOException {
             requests++;
             if (late) task.token.cancel();
+            if (finalResponse != null && requests > 1) return finalResponse;
             if (response == null || (!repeat && requests > 1)) throw new IOException("network");
             return response;
         }
@@ -65,12 +79,69 @@ public class TaskRunnerTest {
     }
 
     @Test public void fastAndCancelPathsNeverConsultTheModelOrDiscoverTools() {
-        for (String command : new String[]{"暂停", "继续", "返回", "回主页", "算了"}) {
+        for (String command : new String[]{"暂停", "继续", "返回", "回主页", "上一首",
+                "下一首", "音量调大", "音量小一点", "算了"}) {
             Device device = new Device(true);
             device.run(command);
             assertEquals("算了".equals(command) ? 0 : 1, device.sent.size());
             assertEquals(0, device.discovery + device.requests + device.screens);
         }
+    }
+
+    @Test public void directInformationToolsReturnTextAndKeepToolResults() {
+        Device weather = new Device(true);
+        weather.response = call("weather_query", "day", "today");
+        weather.finalResponse = new ChatResponse("测试市今天晴，最高8℃，最低1℃。",
+                Collections.emptyList(), "stop");
+        assertEquals("测试市今天晴，最高8℃，最低1℃。", weather.run("今天天气"));
+        assertEquals(1, weather.weatherCalls);
+        assertEquals(0, weather.sent.size());
+        assertEquals("tool", weather.task.transcript.get(2).get("role"));
+        assertEquals("测试市今天晴，最高8℃，最低1℃。",
+                weather.task.transcript.get(2).get("content"));
+
+        Device news = new Device(true);
+        news.response = call("news_query", "category", "latest");
+        news.finalResponse = new ChatResponse("第一条是测试新闻。",
+                Collections.emptyList(), "stop");
+        assertEquals("第一条是测试新闻。", news.run("最近新闻"));
+        assertEquals(1, news.newsCalls);
+        assertEquals(0, news.sent.size());
+        assertTrue(news.task.transcript.get(2).get("content").toString()
+                .contains("测试新闻"));
+    }
+
+    @Test public void directInformationFailureFallsBackToSharjeckOnce() {
+        Device weather = new Device(true);
+        weather.weatherError = new IOException("weather unavailable");
+        weather.response = call("weather_query");
+        assertEquals("", weather.run("今天天气"));
+        assertEquals(Collections.singletonList("今天天气"), weather.sent);
+        assertEquals(1, weather.requests);
+        assertEquals("直接查询失败，已把用户原话交给夏杰处理。",
+                weather.task.transcript.get(2).get("content"));
+
+        Device news = new Device(true);
+        news.newsError = new IOException("news unavailable");
+        news.response = call("news_query");
+        assertEquals("", news.run("最近新闻"));
+        assertEquals(Collections.singletonList("最近新闻"), news.sent);
+        assertEquals(1, news.requests);
+    }
+
+    @Test public void directInformationIsSpokenWhenTheFollowUpModelCallFails() {
+        Device weather = new Device(true);
+        weather.response = call("weather_query");
+        assertEquals("测试市今天晴，最高8℃，最低1℃。", weather.run("今天天气"));
+        assertEquals(2, weather.requests);
+        assertEquals(0, weather.sent.size());
+
+        Device news = new Device(true);
+        news.response = call("news_query");
+        String reply = news.run("最近新闻");
+        assertTrue(reply.contains("测试新闻"));
+        assertFalse(reply.contains("https://"));
+        assertEquals(0, news.sent.size());
     }
 
     @Test public void noNativeReplayOnFailedReviewOrUnsolicitedSecondTool() {
