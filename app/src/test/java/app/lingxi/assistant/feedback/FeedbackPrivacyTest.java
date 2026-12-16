@@ -20,6 +20,9 @@ public final class FeedbackPrivacyTest {
         for (String value : new String[]{
                 "密码是abc", "token=abc", "手机号13800138000", "银行卡6222021234567890123",
                 "https://user:pass@example.org", "data:image/jpeg;base64,AAAA",
+                "138 0013 8000", "１３８-００１３-８０００", "一三八零零一三八零零零",
+                "API_Key: demo", "请送到测试路12号", "验 证 码", "安全\u202E文字",
+                "ftp://example:demo@host", "iVBORw0KGgoAAA",
                 "第一行\n第二行"}) {
             assertTrue(value, FeedbackPrivacy.isSensitive(value));
         }

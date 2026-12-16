@@ -119,9 +119,16 @@ public final class AppSettings {
     }
 
     public boolean saveFeedback(FeedbackSettings feedback) {
-        if (feedback == null) {
-            return false;
-        }
+        if (feedback == null) return false;
+        FeedbackSettings previous = getFeedbackSettings();
+        if (editFeedback(feedback).commit()) return true;
+        // commit() updates the process copy before disk I/O. Restore only feedback keys
+        // on failure so an unsuccessful opt-in cannot enable echo in this process.
+        editFeedback(previous).apply();
+        return false;
+    }
+
+    private SharedPreferences.Editor editFeedback(FeedbackSettings feedback) {
         return preferences.edit()
                 .putBoolean(FeedbackSettings.KEY_ENABLED, feedback.enabled)
                 .putBoolean(FeedbackSettings.KEY_STATUS, feedback.status)
@@ -129,8 +136,7 @@ public final class AppSettings {
                 .putBoolean(FeedbackSettings.KEY_ECHO, feedback.echo)
                 .putString(FeedbackSettings.KEY_SIZE, feedback.size)
                 .putString(FeedbackSettings.KEY_POSITION, feedback.position)
-                .putString(FeedbackSettings.KEY_DURATION, feedback.duration)
-                .commit();
+                .putString(FeedbackSettings.KEY_DURATION, feedback.duration);
     }
 
     public boolean save(String baseUrl, String apiKey, String model, String mcpJson,

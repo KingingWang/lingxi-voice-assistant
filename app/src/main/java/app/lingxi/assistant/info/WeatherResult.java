@@ -58,7 +58,7 @@ public final class WeatherResult {
      * return this field"; invalid values are dropped the same way, so a card never shows a
      * temperature range that is inverted or a probability outside 0-100.
      */
-    static WeatherResult create(String text, int dayIndex, String city, String condition,
+    static WeatherResult create(String currentDetails, int dayIndex, String city, String condition,
                                 Double lowCelsius, Double highCelsius, Double precipitation,
                                 long dataTimeMs, String source) {
         if (dayIndex < TODAY || dayIndex > DAY_AFTER_TOMORROW) {
@@ -70,14 +70,23 @@ public final class WeatherResult {
                 && lowCelsius <= highCelsius;
         boolean rain = precipitation != null && Double.isFinite(precipitation)
                 && precipitation >= 0d && precipitation <= 100d;
-        return new WeatherResult(text == null ? "" : text, dayIndex, displayCity(city),
-                displayCondition(condition), temperature,
+        String place = displayCity(city);
+        String description = displayCondition(condition);
+        StringBuilder text = new StringBuilder(place.isEmpty() ? "当前位置" : place)
+                .append(DAY_LABELS[dayIndex]).append(description);
+        if (temperature) {
+            text.append("，最高").append(formatTemperature(highCelsius))
+                    .append("℃，最低").append(formatTemperature(lowCelsius)).append('℃');
+        }
+        if (rain) text.append("，降水概率").append(Math.round(precipitation)).append('%');
+        text.append(currentDetails).append('。');
+        return new WeatherResult(text.toString(), dayIndex, place, description, temperature,
                 temperature ? lowCelsius : Double.NaN, temperature ? highCelsius : Double.NaN,
                 rain, rain ? (int) Math.round(precipitation) : 0, dataTimeMs,
                 source == null ? "" : source);
     }
 
-    /** The original tool text handed to the model; unchanged by display validation. */
+    /** Text and card share the same validated forecast fields. */
     public String text() {
         return text;
     }
@@ -157,13 +166,11 @@ public final class WeatherResult {
     }
 
     private static String displayCity(String value) {
-        String city = clean(value, MAX_CITY_CHARS);
         // A provider sometimes echoes coordinates or an IP instead of a place name.
-        if (city.isEmpty() || city.matches(".*-?\\d{1,3}\\.\\d+,\\s*-?\\d{1,3}\\.\\d+.*")
-                || city.matches(".*\\b\\d{1,3}(\\.\\d{1,3}){3}\\b.*")) {
+        if (value == null || !value.matches("[\\p{L}\\p{M} .·'’\\-]+")) {
             return "";
         }
-        return city;
+        return clean(value, MAX_CITY_CHARS);
     }
 
     private static String displayCondition(String value) {

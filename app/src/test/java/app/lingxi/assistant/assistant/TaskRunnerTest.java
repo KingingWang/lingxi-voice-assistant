@@ -504,6 +504,106 @@ public class TaskRunnerTest {
         assertFalse(serialized.contains("source"));
     }
 
+    @Test public void readBackDoesNotExposeInternalMarkersOrRepeatCommands() {
+        RecentConversation history = new RecentConversation();
+        Device weather = new Device(true);
+        String reply = weather.run("今天天气");
+        history.complete(weather.task, "今天天气", reply, true);
+        assertEquals(reply, history.readBack(weather.task));
+        assertTrue(history.snapshot(weather.task).get(0).assistant.startsWith(TaskSession.TOOL_PREFIX));
+        Device memory = new Device(true);
+        memory.response = call("memory_save", "text", "我喜欢蓝色");
+        reply = memory.run("记住我喜欢蓝色");
+        history.complete(memory.task, "记住我喜欢蓝色", reply, true);
+        assertEquals("已记住这条长期偏好。", history.readBack(memory.task));
+        Device screen = new Device(true);
+        screen.response = call("screen_key", "key", "enter");
+        screen.followUp = answer();
+        reply = screen.run("帮我点一下");
+        history.complete(screen.task, "帮我点一下", reply, true);
+        assertTrue(history.readBack(screen.task).contains("结果还没有确认"));
+        assertEquals(1, screen.actions);
+    }
+
+    @Test public void repeatsNeverRefreshExpiryOrCrossSettingsScopes() {
+        RecentConversation history = new RecentConversation();
+        Device device = new Device(true);
+        device.task.completed = true;
+        history.complete(device.task, "提问", "测试回答", true);
+        device.now = 119_999L;
+        assertEquals("测试回答", history.readBack(device.task));
+        assertEquals("测试回答", history.readBack(device.task));
+        assertEquals(1, history.snapshot(device.task).size());
+        device.now++;
+        assertEquals("刚才没有可以重复的回答。", history.readBack(device.task));
+        assertTrue(history.snapshot(device.task).isEmpty());
+        history.complete(device.task, "再次提问", "新回答", true);
+        TaskSession other = new TaskSession(2L, new AppSettings.Snapshot(
+                Json.obj("memory_scope", "other")), () -> device.now);
+        assertEquals("刚才没有可以重复的回答。", history.readBack(other));
+        assertTrue(history.snapshot(device.task).isEmpty());
+        assertEquals(0, device.requests + device.newsCalls + device.weatherCalls
+                + device.discovery + device.saves + device.actions + device.sent.size());
+    }
+
+    @Test public void unavailableOrSensitiveLatestAnswerNeverExposesAnOlderOne() {
+        RecentConversation history = new RecentConversation();
+        TaskSession task = new Device(true).task;
+        task.completed = true;
+        String empty = history.readBack(task);
+        history.complete(task, "问题", "上一次的回答", true);
+        history.blockRepeat();
+        assertEquals(empty, history.readBack(task));
+        assertEquals(1, history.snapshot(task).size());
+        history.complete(task, "问题", "新回答", true);
+        assertEquals("新回答", history.readBack(task));
+        history.complete(task, "问题", "投递失败", false);
+        assertEquals(empty, history.readBack(task));
+        assertEquals(2, history.snapshot(task).size());
+        history.complete(task, "私密", "123 456", true);
+        assertEquals(empty, history.readBack(task));
+        task.privateReply = true;
+        history.complete(task, "不可重复", "截短后看起来安全的内容", true);
+        assertEquals(empty, history.readBack(task));
+        history.clear();
+        assertTrue(history.snapshot(task).isEmpty());
+        assertEquals(empty, history.readBack(task));
+    }
+
+    @Test public void newsFallbackReadsOnlySafeHeadlinesWithoutLinkLines() {
+        Device news = new Device(true) {
+            @Override public String news(String category) {
+                return "最近新闻（中新网）：1. 测试新闻\nhttps://example.org/story\n2. 测试标题";
+            }
+        };
+        String reply = news.run("最近新闻");
+        assertTrue(news.bodies.get(0).contains("https://example.org/story"));
+        assertEquals("最近新闻（中新网）：1. 测试新闻 2. 测试标题", reply);
+        RecentConversation history = new RecentConversation();
+        history.complete(news.task, "最近新闻", reply, true);
+        assertEquals(reply, history.readBack(news.task));
+        news.task.result(TaskSession.Effect.INFO, "1. 测试新闻\n2. 验证码");
+        assertEquals(ConversationHistory.Source.NOT_REPEATABLE, news.task.historySource());
+    }
+
+    @Test public void privacyCheckPrecedesSpeechAndHistoryTruncation() {
+        Device device = new Device(true);
+        String content = String.join("", Collections.nCopies(250, "字")) + "验证码";
+        device.response = new ChatResponse(content, Collections.emptyList(), "stop");
+        assertFalse(device.run("讲个故事").contains("验证码"));
+        assertTrue(device.task.privateReply);
+        assertEquals(ConversationHistory.Source.NOT_REPEATABLE, device.task.historySource());
+    }
+
+    @Test public void noSuccessClaimWhenReviewFrameIsUnavailable() {
+        Device device = new Device(true);
+        device.response = call("screen_key", "key", "enter");
+        device.failFrame = 2;
+        device.followUp = new ChatResponse("已成功播放", Collections.emptyList(), "stop");
+        assertTrue(device.run("帮我点一下").contains("没能确认"));
+        assertFalse(device.task.completed);
+    }
+
     @Test public void eighthModelTurnNeverExecutesAnUnreviewedSideEffect() {
         Device device = new Device(true);
         device.repeat = true;
@@ -512,6 +612,7 @@ public class TaskRunnerTest {
         String reply = device.run("帮我找到这部电视剧然后全屏");
 
         assertEquals(8, device.requests);
+        assertTrue(device.offered.get(7).isEmpty());
         assertEquals(7, device.actions);
         assertTrue(reply.contains("没能确认"));
     }

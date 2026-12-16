@@ -1,10 +1,12 @@
 package app.lingxi.assistant.feedback;
 
-import android.annotation.SuppressLint;
 import android.accessibilityservice.AccessibilityService;
+import android.annotation.SuppressLint;
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 import app.lingxi.assistant.config.AppSettings;
@@ -14,7 +16,7 @@ import app.lingxi.assistant.screen.ScreenController;
 /** Process owner for the feedback controller and its single current overlay host. */
 public final class FeedbackRuntime {
     public enum Diagnostic {
-        DISABLED, WAITING_FOR_ACCESSIBILITY, AVAILABLE, MOUNT_FAILED
+        DISABLED, WAITING_FOR_ACCESSIBILITY, AVAILABLE, MOUNT_FAILED, REMOVAL_FAILED
     }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -29,29 +31,35 @@ public final class FeedbackRuntime {
     private static AccessibilityService host;
     private static long sessionId;
 
-    private static final FeedbackSink SINK = new FeedbackSink() {
+    private static FeedbackSink sink = FeedbackSink.NONE;
+
+    /** Never look up a new session's controller from an old worker's posted callback. */
+    private static final class SessionSink implements FeedbackSink {
+        private final FeedbackController owner;
+
+        SessionSink(FeedbackController owner) {
+            this.owner = owner;
+        }
+
         @Override public void emit(long generation, FeedbackEvent.Type type, String payload) {
             onMain(() -> {
-                FeedbackController current = controller;
-                if (current != null) current.emit(generation, type, payload);
+                if (owner == controller) owner.emit(generation, type, payload);
             });
         }
 
         @Override public void emitWeather(long generation, FeedbackEvent.WeatherCard card) {
             onMain(() -> {
-                FeedbackController current = controller;
-                if (current != null) current.emitWeather(generation, card);
+                if (owner == controller) owner.emitWeather(generation, card);
             });
         }
 
         @Override public void emitSpeech(long generation, FeedbackEvent.Type type,
                                          String payload, long speechId) {
             onMain(() -> {
-                FeedbackController current = controller;
-                if (current != null) current.emitSpeech(generation, type, payload, speechId);
+                if (owner == controller) owner.emitSpeech(generation, type, payload, speechId);
             });
         }
-    };
+    }
 
     private FeedbackRuntime() { }
 
@@ -69,22 +77,19 @@ public final class FeedbackRuntime {
                         current.render(state);
                     }
                 });
+        sink = new SessionSink(controller);
         ScreenController.installCaptureGate(timeoutMs -> {
-            CaptureCoordinator.Lease lease = COORDINATOR.acquire(timeoutMs);
-            return new ScreenController.CaptureLease() {
-                @Override public void close() {
-                    lease.close();
-                }
-            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                throw new IllegalStateException("cannot wait for window isolation on main");
+            }
+            return COORDINATOR.acquire(timeoutMs)::close;
         });
         ScreenAccessibilityService connected = ScreenAccessibilityService.get();
         if (connected != null) {
             host = connected;
             overlay = new FeedbackOverlay(connected, controller, settings::getFeedbackSettings,
                     COORDINATOR);
-            if (settings.getFeedbackSettings().enabled) {
-                COORDINATOR.setHost(overlay);
-            }
+            updateHost();
         }
     }
 
@@ -99,8 +104,9 @@ public final class FeedbackRuntime {
             controller.dismiss();
         }
         controller = null;
+        sink = FeedbackSink.NONE;
         settings = null;
-        ScreenController.installCaptureGate(null);
+        // The process gate must also protect late work after a service restart.
         FeedbackWindowRegistry.clear();
     }
 
@@ -110,20 +116,21 @@ public final class FeedbackRuntime {
             return;
         }
         FeedbackOverlay previous = overlay;
+        controller.dismiss();
         if (previous != null) {
             previous.destroy();
         }
         host = service;
         overlay = new FeedbackOverlay(service, controller, settings::getFeedbackSettings,
                 COORDINATOR);
-        COORDINATOR.setHost(settings.getFeedbackSettings().enabled ? overlay : null);
-        overlay.render(controller.currentState());
+        updateHost();
     }
 
     public static synchronized void detach(ScreenAccessibilityService service) {
         if (host != service) {
             return;
         }
+        controller.dismiss();
         FeedbackOverlay current = overlay;
         overlay = null;
         host = null;
@@ -133,13 +140,19 @@ public final class FeedbackRuntime {
     }
 
     public static FeedbackSink sink() {
-        return SINK;
+        return sink;
     }
 
     public static void begin(long generation) {
         onMain(() -> {
             FeedbackController current = controller;
-            if (current != null) current.begin(generation);
+            if (current == null) return;
+            if (canDisplay() && settings.getFeedbackSettings().showsAnything()) {
+                updateHost();
+                current.begin(generation);
+            } else {
+                current.dismiss();
+            }
         });
     }
 
@@ -151,35 +164,43 @@ public final class FeedbackRuntime {
     }
 
     public static void settingsChanged() {
+        // A settings change can revoke echo or subtitles independently of the master switch.
+        // Start with a clean state at the next wake, never re-render pre-change content.
         onMain(() -> {
-            FeedbackController current = controller;
-            AppSettings currentSettings = settings;
-            if (current == null || currentSettings == null) {
-                return;
-            }
-            if (!currentSettings.getFeedbackSettings().enabled) {
-                current.dismiss();
-                COORDINATOR.setHost(null);
-            } else if (overlay != null) {
-                COORDINATOR.setHost(overlay);
-            }
-            FeedbackOverlay currentOverlay = overlay;
-            if (currentOverlay != null) {
-                currentOverlay.refresh();
-            }
+            dismiss();
+            updateHost();
         });
     }
 
-    public static boolean canShowSubtitles() {
-        AppSettings current = settings;
-        FeedbackOverlay currentOverlay = overlay;
-        return current != null && current.getFeedbackSettings().showsSubtitles()
-                && currentOverlay != null && !currentOverlay.isMountFailed();
+    private static void updateHost() {
+        COORDINATOR.setHost(settings != null && settings.getFeedbackSettings().showsAnything()
+                ? overlay : null);
+    }
+
+    public static boolean isFeedbackEvent(CharSequence packageName, int windowId) {
+        if (FeedbackWindowRegistry.isFeedbackEvent(packageName, windowId,
+                SystemClock.elapsedRealtime())) return true;
+        return overlay != null && host != null && packageName != null
+                && host.getPackageName().contentEquals(packageName) && overlay.ownsWindow(windowId);
+    }
+
+    private static boolean canDisplay() {
+        if (host == null || overlay == null || overlay.isMountFailed()
+                || COORDINATOR.isQuarantined()) return false;
+        PowerManager power = host.getSystemService(PowerManager.class);
+        KeyguardManager lock = host.getSystemService(KeyguardManager.class);
+        return power != null && power.isInteractive() && lock != null && !lock.isKeyguardLocked();
+    }
+
+    public static boolean canShowSubtitles(long generation) {
+        return controller != null && controller.isActive(generation)
+                && canDisplay() && settings.getFeedbackSettings().showsSubtitles();
     }
 
     public static Diagnostic diagnostic() {
+        if (COORDINATOR.isQuarantined()) return Diagnostic.REMOVAL_FAILED;
         AppSettings current = settings;
-        if (current == null || !current.getFeedbackSettings().enabled) {
+        if (current == null || !current.getFeedbackSettings().showsAnything()) {
             return Diagnostic.DISABLED;
         }
         if (ScreenAccessibilityService.get() == null || overlay == null) {

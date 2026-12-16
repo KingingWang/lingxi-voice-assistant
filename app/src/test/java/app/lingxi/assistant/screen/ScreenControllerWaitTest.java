@@ -62,7 +62,7 @@ public final class ScreenControllerWaitTest {
         }
     }
 
-    @Test public void firstWindowEventDoesNotEndTheSettleWaitEarly() {
+    @Test public void continuousVideoEventsNeitherSkipSettlingNorConsumeFullSearchTimeout() {
         AtomicLong sequence = new AtomicLong();
         ScreenController.WindowSource changing = new ScreenController.WindowSource() {
             @Override public String packageName() { return "com.example.tv"; }
@@ -80,7 +80,7 @@ public final class ScreenControllerWaitTest {
                 new RootBridge(MISSING_BRIDGE_DIR), System::currentTimeMillis, changing);
         controller.beginTask(new CancelToken());
         long started = System.currentTimeMillis();
-        controller.awaitChange(600L);
+        controller.awaitChange(3_000L);
         long elapsed = System.currentTimeMillis() - started;
         assertTrue("continuous window changes must remain bounded, waited " + elapsed,
                 elapsed >= 500L && elapsed < 2_000L);

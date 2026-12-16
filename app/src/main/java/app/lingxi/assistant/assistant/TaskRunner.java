@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 import app.lingxi.assistant.feedback.FeedbackEvent;
+import app.lingxi.assistant.feedback.FeedbackPrivacy;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.llm.ChatResponse;
@@ -21,6 +22,8 @@ import static app.lingxi.assistant.assistant.TaskSession.Effect;
 
 /** The same loop runs on Android and against a deterministic, recording test device. */
 final class TaskRunner {
+    private static final int MAX_MODEL_TURNS = 8;
+
     interface Port {
         boolean send(String command);
         boolean remember(String preference);
@@ -59,8 +62,11 @@ final class TaskRunner {
 
     String run() {
         task.check();
-        if (IntentRouter.isCancel(user)) return "好的，已停止。";
-        if (CommandSafety.isBlocked(user)) return "这个操作我不能执行。";
+        if (IntentRouter.isCancel(user)) {
+            task.outcome = FeedbackEvent.Type.DISMISS;
+            return "好的，已停止。";
+        }
+        if (CommandSafety.isBlocked(user)) return reject("这个操作我不能执行。");
         String fast = IntentRouter.fastCommand(user, task.settings.favorites, directCommands);
         if (!fast.isEmpty()) return sendOnce(fast);
         if (!task.settings.configured()) return unavailable();
@@ -98,28 +104,35 @@ final class TaskRunner {
         Map<String, McpTool> remote = opera || IntentRouter.wantsMemory(user)
                 ? Collections.emptyMap() : port.discover(user);
         TurnRequest source = new TurnRequest(messages, remote);
-        for (int turn = 0; turn < 8; turn++) {
+        for (int turn = 1; turn <= MAX_MODEL_TURNS; turn++) {
             task.check();
+            // Never advertise an action that cannot be reviewed on a subsequent turn.
+            if (turn == MAX_MODEL_TURNS) task.confirmationOnly = true;
             ChatResponse response = port.ask(source);
             task.check();
             if (ExecutionPolicy.containsImageData(response)) return incomplete();
             if (!response.hasToolCalls()) {
+                if (task.review && !source.frameReady && task.effect == Effect.SENT) {
+                    return incomplete();
+                }
                 String answer = ExecutionPolicy.speech(response.getContent());
                 String finish = response.getFinishReason();
                 task.completed = !answer.isEmpty() && (finish.isEmpty() || "stop".equals(finish));
-                return answer.isEmpty() ? incomplete() : answer;
+                if (!task.completed) return incomplete();
+                // The spoken answer is length-limited and may already have had links stripped.
+                task.privateReply = FeedbackPrivacy.isSensitive(response.getContent());
+                return answer;
             }
-            if (!ExecutionPolicy.valid(response, source.offered)) return incomplete();
+            if (task.confirmationOnly || !ExecutionPolicy.valid(response, source.offered)) {
+                return incomplete();
+            }
             ToolCall call = response.getToolCalls().get(0);
-            // The eighth request is the last one. A side-effecting tool here could never be
-            // reviewed by a following model turn, so stop honestly before executing it.
-            if (turn == 7) return incomplete();
             messages.add(Messages.assistant(response));
             String result = execute(call, remote.get(call.getName()));
             if (result == null) return ""; // native app owns speech
             if (task.effect == Effect.REJECTED) return result;
             messages.add(Messages.tool(call, result));
-            if (task.visual && turn < 7) {
+            if (task.visual) {
                 port.awaitChange("sharjeck_execute".equals(call.getName()) ? 3000L : 450L);
                 port.releaseFrame(false);
             }
@@ -328,7 +341,11 @@ final class TaskRunner {
         task.check();
         task.effect = Effect.UNKNOWN;
         task.nativeCalls++;
-        if (!port.send(command)) return reject("指令没有发出，请检查语音服务。");
+        if (!port.send(command)) {
+            task.outcome = FeedbackEvent.Type.FAILED;
+            task.effect = Effect.REJECTED;
+            return "指令没有发出，请检查语音服务。";
+        }
         task.result(Effect.SENT, "指令已发送给夏杰，执行结果未核实。");
         return "";
     }
@@ -342,6 +359,7 @@ final class TaskRunner {
 
     private String reject(String message) {
         task.effect = Effect.REJECTED;
+        task.outcome = FeedbackEvent.Type.REJECTED;
         return message;
     }
 
@@ -350,6 +368,7 @@ final class TaskRunner {
         if (task.effect == Effect.VERIFIED) return "已记住您的偏好。";
         if (!task.informationSpeech().isEmpty()) return task.informationSpeech();
         if (task.effect == Effect.INFO) return "信息已经查到，但没能整理成播报。";
+        task.outcome = FeedbackEvent.Type.FAILED;
         return "这次没能完成，请换个说法再试。";
     }
 }

@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Display-only pagination and reading-time policy. It never splits one TTS request. */
 public final class SubtitlePolicy {
@@ -12,6 +14,8 @@ public final class SubtitlePolicy {
     public static final long MIN_PAGE_MS = 3_000L;
     public static final long LAST_PAGE_EXTRA_MS = 2_000L;
     public static final String LONG_NOTICE = "内容较长，可再叫我说一遍";
+    private static final Pattern VALUE = Pattern.compile(
+            "[+−-]?\\d+(?:[:：.]\\d+)*(?:℃|°[CF]|%|％|度)?");
 
     public interface LineMeasurer {
         int lineCount(String text, int widthPx);
@@ -108,7 +112,8 @@ public final class SubtitlePolicy {
             }
             if (visible.size() < pages.size()) {
                 int last = visible.size() - 1;
-                visible.set(last, visible.get(last) + "\n" + LONG_NOTICE);
+                // Reserve a separate page rather than clipping the notice below a full page.
+                visible.set(last, LONG_NOTICE);
             }
             return pages(visible, visibleDurations);
         }
@@ -123,8 +128,8 @@ public final class SubtitlePolicy {
             long floor = MIN_PAGE_MS + (index == durations.size() - 1
                     ? LAST_PAGE_EXTRA_MS : 0L);
             long extra = Math.max(0L, durations.get(index) - floor);
-            long kept = compressible == 0L ? 0L
-                    : Math.round((double) extra * available / compressible);
+            // Round down so independent rounding never exceeds the hard deadline.
+            long kept = compressible == 0L ? 0L : extra * available / compressible;
             durations.set(index, floor + kept);
         }
         return pages(pages, durations);
@@ -143,9 +148,17 @@ public final class SubtitlePolicy {
         List<String> result = new ArrayList<>();
         BreakIterator boundaries = BreakIterator.getCharacterInstance(Locale.ROOT);
         boundaries.setText(unit);
+        Matcher values = VALUE.matcher(unit);
+        boolean hasValue = values.find();
+        boolean keepWhole = hasValue && measurer.lineCount(values.group(), widthPx) <= maxLines;
         List<Integer> offsets = new ArrayList<>();
         for (int offset = boundaries.first(); offset != BreakIterator.DONE;
              offset = boundaries.next()) {
+            while (hasValue && offset >= values.end()) {
+                hasValue = values.find();
+                keepWhole = hasValue && measurer.lineCount(values.group(), widthPx) <= maxLines;
+            }
+            if (keepWhole && offset > values.start()) continue;
             offsets.add(offset);
         }
         if (offsets.isEmpty() || offsets.get(offsets.size() - 1) != unit.length()) {
@@ -153,15 +166,14 @@ public final class SubtitlePolicy {
         }
         int startIndex = 0;
         while (startIndex < offsets.size() - 1) {
-            int fittingIndex = startIndex;
-            for (int endIndex = startIndex + 1; endIndex < offsets.size(); endIndex++) {
-                String candidate = unit.substring(offsets.get(startIndex), offsets.get(endIndex));
-                if (measurer.lineCount(candidate, widthPx) > maxLines) break;
-                fittingIndex = endIndex;
-            }
-            if (fittingIndex == startIndex) {
-                // One grapheme cannot fit: retain it rather than looping or dropping text.
-                fittingIndex = startIndex + 1;
+            // StaticLayout is expensive on a TV. Search for the last fitting boundary.
+            int fittingIndex = startIndex + 1;
+            int limit = offsets.size() - 1;
+            while (fittingIndex < limit) {
+                int mid = (fittingIndex + limit + 1) / 2;
+                String candidate = unit.substring(offsets.get(startIndex), offsets.get(mid));
+                if (measurer.lineCount(candidate, widthPx) <= maxLines) fittingIndex = mid;
+                else limit = mid - 1;
             }
             result.add(unit.substring(offsets.get(startIndex), offsets.get(fittingIndex)));
             startIndex = fittingIndex;

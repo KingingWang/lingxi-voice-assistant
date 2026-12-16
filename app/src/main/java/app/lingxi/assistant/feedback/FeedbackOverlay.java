@@ -1,7 +1,6 @@
 package app.lingxi.assistant.feedback;
 
 import android.accessibilityservice.AccessibilityService;
-import android.graphics.Rect;
 import android.graphics.PixelFormat;
 import android.os.Handler;
 import android.os.Looper;
@@ -11,7 +10,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.util.Collections;
 import java.util.List;
@@ -34,7 +32,8 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
     private List<SubtitlePolicy.Page> pages = Collections.emptyList();
     private Runnable pageAction;
     private int mountedWindowId = -1;
-    private boolean mountFailed;
+    private volatile boolean mountFailed;
+    private boolean destroyed;
 
     public FeedbackOverlay(AccessibilityService service, FeedbackController controller,
                            FeedbackController.SettingsProvider settings,
@@ -59,56 +58,59 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
             main.post(() -> render(state));
             return;
         }
+        if (destroyed) return;
+        if (!state.visible() || mountFailed || !settings.settings().showsAnything()) {
+            removeImmediate();
+            return;
+        }
         desired = state;
-        if (!state.visible() || !settings.settings().enabled || !coordinator.canShow()) {
+        try {
+            if (!coordinator.canShow()) {
+                removeWindowOnly();
+                return;
+            }
+            if (state.revision != renderedRevision) {
+                renderedRevision = state.revision;
+                pageIndex = 0;
+                preparePages(state);
+            }
+            showCurrentPage();
+        } catch (RuntimeException failure) {
+            mountFailed = true;
             removeImmediate();
-            return;
         }
-        if (state.revision != renderedRevision) {
-            renderedRevision = state.revision;
-            pageIndex = 0;
-            preparePages(state);
-        }
-        showCurrentPage();
-    }
-
-    public void refresh() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post(this::refresh);
-            return;
-        }
-        if (!settings.settings().enabled) {
-            removeImmediate();
-            return;
-        }
-        renderedRevision = -1L;
-        render(desired);
     }
 
     @Override public void requestHide(long captureId) {
         runOnMain(() -> {
-            // Page timers keep advancing while hidden; only the mounted window is removed.
-            removeWindowOnly();
-            // Two compositor frames are extra buffering only; removal is the actual signal.
+            if (destroyed || !coordinator.isActive(captureId)) return;
+            if (view == null) {
+                coordinator.confirmHidden(this, captureId);
+                return;
+            }
+            if (!removeWindowOnly()) return;
+            // Frame callbacks are extra buffering, never proof of successful removal.
             Choreographer.getInstance().postFrameCallback(first ->
-                    Choreographer.getInstance().postFrameCallback(second ->
-                            coordinator.confirmHidden(captureId)));
+                    Choreographer.getInstance().postFrameCallback(second -> {
+                        if (!destroyed && (view == null || !view.isAttachedToWindow())) {
+                            coordinator.confirmHidden(this, captureId);
+                        }
+                    }));
         });
     }
 
     @Override public void requestRestore(long captureId) {
         runOnMain(() -> {
-            if (coordinator.canShow()) {
-                render(desired);
+            if (!destroyed && coordinator.canShow()) {
+                render(controller.currentState());
             }
         });
     }
 
     public void destroy() {
         runOnMain(() -> {
-            cancelPageTimer();
+            destroyed = true;
             removeImmediate();
-            desired = RenderState.NONE;
             coordinator.clearHost(this);
         });
     }
@@ -123,7 +125,8 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
         FeedbackSettings preference = settings.settings();
         int textWidth = Math.max(1, (int) (displayWidth * 0.80f)
                 - 2 * dp(24));
-        pages = SubtitlePolicy.paginate(state.primary, textWidth, 3,
+        int lines = state.secondary.isEmpty() ? 3 : 2;
+        pages = SubtitlePolicy.paginate(state.primary, textWidth, lines,
                 preference.isExtended(),
                 (text, ignored) -> measuring.lineCount(text, textWidth,
                         preference.subtitleSp()));
@@ -134,7 +137,7 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
 
     private void showCurrentPage() {
         FeedbackSettings preference = settings.settings();
-        if (!coordinator.canShow()) {
+        if (destroyed || mountFailed || !coordinator.canShow()) {
             return;
         }
         if (desired.mode == RenderState.Mode.SUBTITLE) {
@@ -163,7 +166,7 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
         long generation = desired.generation;
         pageAction = () -> {
             pageAction = null;
-            if (desired.revision != revision) {
+            if (destroyed || desired.revision != revision) {
                 return;
             }
             if (pageIndex + 1 < pages.size()) {
@@ -223,11 +226,10 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
             }
             if (view.getParent() == null) {
                 windows.addView(view, params);
-                registerWindow();
             } else {
                 windows.updateViewLayout(view, params);
             }
-            scheduleWindowRegistration(view);
+            if (mountedWindowId < 0) scheduleWindowRegistration(view);
             mountFailed = false;
         } catch (RuntimeException failure) {
             mountFailed = true;
@@ -235,80 +237,70 @@ public final class FeedbackOverlay implements CaptureCoordinator.Host {
         }
     }
 
-    private void registerWindow() {
-        if (view == null) {
-            return;
-        }
-        int[] location = new int[2];
-        view.getLocationOnScreen(location);
-        Rect overlayBounds = new Rect(location[0], location[1],
-                location[0] + view.getWidth(), location[1] + view.getHeight());
-        List<AccessibilityWindowInfo> available = service.getWindows();
-        for (AccessibilityWindowInfo window : available) {
-            try {
-                AccessibilityNodeInfo root = window.getRoot();
-                if (root == null) {
-                    continue;
-                }
-                try {
-                    CharSequence packageName = root.getPackageName();
-                    if (packageName == null
-                            || !service.getPackageName().contentEquals(packageName)) {
-                        continue;
-                    }
-                } finally {
-                    root.recycle();
-                }
-                Rect bounds = new Rect();
-                window.getBoundsInScreen(bounds);
-                boolean sameType = window.getType()
-                        == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY;
-                boolean sameBounds = Math.abs(bounds.left - overlayBounds.left) <= 4
-                        && Math.abs(bounds.top - overlayBounds.top) <= 4
-                        && Math.abs(bounds.right - overlayBounds.right) <= 4
-                        && Math.abs(bounds.bottom - overlayBounds.bottom) <= 4;
-                if (mountedWindowId < 0 && sameType && sameBounds && window.getId() >= 0) {
-                    mountedWindowId = window.getId();
-                    FeedbackWindowRegistry.register(service.getPackageName(), mountedWindowId,
-                            SystemClock.elapsedRealtime());
-                }
-            } finally {
-                window.recycle();
-            }
-        }
+    /** Android may send the window-added event before the first animation callback. */
+    boolean ownsWindow(int id) {
+        if (destroyed || id < 0 || view == null || !view.isAttachedToWindow()) return false;
+        if (mountedWindowId < 0) registerOwnWindow();
+        return id == mountedWindowId;
     }
 
-    /** Window bounds and ids are reliable only after the newly mounted view was laid out. */
     private void scheduleWindowRegistration(FeedbackView target) {
-        Choreographer.getInstance().postFrameCallback(first ->
-                Choreographer.getInstance().postFrameCallback(second -> {
-                    if (view == target && target.getParent() != null) {
-                        registerWindow();
-                    }
-                }));
+        target.postOnAnimation(() -> {
+            if (destroyed || view != target || !target.isAttachedToWindow()
+                    || mountedWindowId >= 0) return;
+            registerOwnWindow();
+        });
+    }
+
+    /** Only inspect our own attached View, even with screen sharing enabled. */
+    private void registerOwnWindow() {
+        AccessibilityNodeInfo ownNode = null;
+        try {
+            ownNode = view.createAccessibilityNodeInfo();
+            if (ownNode == null || ownNode.getWindowId() < 0) return;
+            mountedWindowId = ownNode.getWindowId();
+            FeedbackWindowRegistry.register(service.getPackageName(), mountedWindowId,
+                    SystemClock.elapsedRealtime());
+        } catch (RuntimeException ignored) {
+            // Unknown window events must continue to invalidate stale observations.
+        } finally {
+            if (ownNode != null) ownNode.recycle();
+        }
     }
 
     private void removeImmediate() {
         cancelPageTimer();
+        desired = RenderState.NONE;
+        pages = Collections.emptyList();
+        renderedRevision = -1L;
         removeWindowOnly();
     }
 
-    private void removeWindowOnly() {
+    private boolean removeWindowOnly() {
         if (view == null) {
-            return;
+            return true;
+        }
+        try {
+            view.clearContent();
+            if (view.getParent() != null) {
+                windows.removeViewImmediate(view);
+            }
+            if (view.getParent() != null || view.isAttachedToWindow()) {
+                throw new IllegalStateException("feedback window still attached");
+            }
+        } catch (RuntimeException failure) {
+            mountFailed = true;
+            cancelPageTimer();
+            desired = RenderState.NONE;
+            pages = Collections.emptyList();
+            coordinator.removalFailed();
+            return false;
         }
         if (mountedWindowId >= 0) {
             FeedbackWindowRegistry.unregister(mountedWindowId, SystemClock.elapsedRealtime());
             mountedWindowId = -1;
         }
-        try {
-            if (view.getParent() != null) {
-                windows.removeViewImmediate(view);
-            }
-        } catch (RuntimeException ignored) {
-            // A host that is already gone has no residual window to manage.
-        }
-        view.clearContent();
+        return true;
     }
 
     private int dp(float value) {

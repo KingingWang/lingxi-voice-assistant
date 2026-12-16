@@ -114,6 +114,7 @@ public final class FeedbackControllerTest {
         assertEquals("正在等待画面变化", harness.latest().primary);
         harness.controller.emit(1L, FeedbackEvent.Type.SLOW, "");
         harness.controller.emit(1L, FeedbackEvent.Type.QUERY_WEATHER, "");
+        harness.scheduler.advance(150L);
         assertEquals("正在查天气", harness.latest().primary);
     }
 
@@ -200,6 +201,61 @@ public final class FeedbackControllerTest {
         harness.controller.emitSpeech(1L, FeedbackEvent.Type.ANSWER,
                 "登录密码是 123456，地址 https://user:pass@example.org", 1L);
         assertEquals(FeedbackPrivacy.RECEIVED, harness.latest().primary);
+    }
+
+    @Test public void retryReturnsToListeningAndErrorsNeverRetainEcho() {
+        Harness harness = new Harness();
+        harness.controller.begin(1L);
+        harness.controller.emit(1L, FeedbackEvent.Type.LISTENING, "");
+        harness.controller.emit(1L, FeedbackEvent.Type.ASR_RETRY, "");
+        harness.controller.emit(1L, FeedbackEvent.Type.READY, "");
+        assertEquals("我在听，您说", harness.latest().primary);
+        harness.controller.emit(1L, FeedbackEvent.Type.LISTENING, "");
+        assertEquals("正在听", harness.latest().primary);
+        harness.controller.emit(1L, FeedbackEvent.Type.ECHO, "家庭话题");
+        harness.controller.emit(1L, FeedbackEvent.Type.REJECTED, "");
+        assertEquals("", harness.latest().secondary);
+    }
+
+    @Test public void instantQueryNeverFlashesAndDetachedSessionCannotReplayAnAnswer() {
+        Harness harness = new Harness();
+        harness.controller.begin(1L);
+        harness.controller.emit(1L, FeedbackEvent.Type.QUERY_NEWS, "");
+        harness.scheduler.advance(149L);
+        assertFalse(harness.latest().visible());
+        harness.controller.emit(1L, FeedbackEvent.Type.QUERY_DONE, "");
+        harness.scheduler.advance(1L);
+        assertEquals("正在整理回答", harness.latest().primary);
+        harness.controller.dismiss();
+        harness.controller.emit(1L, FeedbackEvent.Type.ANSWER, "迟到的回答");
+        assertFalse(harness.controller.currentState().visible());
+    }
+
+    @Test public void dismissalClearsVisibleQueryAndRejectsLateResults() {
+        Harness harness = new Harness();
+        harness.controller.begin(2L);
+        harness.controller.emit(2L, FeedbackEvent.Type.QUERY_WEATHER, "");
+        harness.scheduler.advance(150L);
+        assertEquals("正在查天气", harness.latest().primary);
+        harness.controller.emit(2L, FeedbackEvent.Type.DISMISS, "");
+        assertFalse(harness.controller.isActive(2L));
+        harness.controller.emit(2L, FeedbackEvent.Type.QUERY_DONE, "");
+        harness.controller.emit(2L, FeedbackEvent.Type.ANSWER, "迟到的回答");
+        assertFalse(harness.latest().visible());
+        harness.controller.begin(3L);
+        harness.controller.emit(3L, FeedbackEvent.Type.READY, "");
+        harness.controller.emit(2L, FeedbackEvent.Type.DISMISS, "");
+        assertEquals("我在听，您说", harness.latest().primary);
+    }
+
+    @Test public void noPageCallbackStillClearsAnswerAtMaximumLifetime() {
+        Harness harness = new Harness();
+        harness.controller.begin(1L);
+        harness.controller.emit(1L, FeedbackEvent.Type.ANSWER, "不能常驻");
+        harness.scheduler.advance(SubtitlePolicy.MAX_TOTAL_MS);
+        assertFalse(harness.latest().visible());
+        harness.controller.emit(1L, FeedbackEvent.Type.ANSWER, "不应复活");
+        assertFalse(harness.latest().visible());
     }
 
     @Test public void unfinishedWeatherCardAndStatusOnlyAnswerAreBounded() {

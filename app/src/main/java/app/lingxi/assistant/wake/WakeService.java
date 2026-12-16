@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -70,6 +72,11 @@ public final class WakeService extends Service {
     private NetworkGuard networkGuard;
 
     private final Runnable connectRunnable = this::connectStockWake;
+    private final BroadcastReceiver hideFeedback = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            FeedbackRuntime.dismiss();
+        }
+    };
 
     private final IEventListener.Stub eventListener = new IEventListener.Stub() {
         @Override public void onEvent(int event, String message, Bundle extras) {
@@ -122,6 +129,9 @@ public final class WakeService extends Service {
         acquireWakeLock();
         mainHandler = new Handler(Looper.getMainLooper());
         FeedbackRuntime.start(this);
+        IntentFilter interruptions = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        interruptions.addAction(Intent.ACTION_USER_BACKGROUND);
+        registerReceiver(hideFeedback, interruptions);
         assistantController = new AssistantController(this, this::updateStatus,
                 FeedbackRuntime.sink());
         historyReset = assistantController::clearHistory;
@@ -159,6 +169,7 @@ public final class WakeService extends Service {
         stopWakePrompt();
         if (assistantController != null) assistantController.close();
         historyReset = null;
+        unregisterReceiver(hideFeedback);
         FeedbackRuntime.stop();
         if (networkGuard != null) networkGuard.stop();
         if (stockHandler != null) {
@@ -243,6 +254,7 @@ public final class WakeService extends Service {
 
     private void beginAssistantWake(String message, boolean realWake) {
         if (!running) return;
+        FeedbackRuntime.dismiss();
         wakeCount++;
         cancelAsrTimeout();
         recognitionDeadline = SystemClock.elapsedRealtime() + AsrPolicy.SESSION_TIMEOUT_MS;
@@ -275,11 +287,12 @@ public final class WakeService extends Service {
      * @return true when the recognizer was created and the session deadline should run
      */
     private boolean startRecognition(long generation, boolean speechTest, boolean showFeedback) {
+        int attempt = asrRetries;
         try {
             recognizer = new SharjeckSpeechRecognizer(this,
                     new SharjeckSpeechRecognizer.Callback() {
                         @Override public void onReady() {
-                            if (generation != recognitionGeneration) return;
+                            if (generation != recognitionGeneration || attempt != asrRetries) return;
                             if (showFeedback) {
                                 FeedbackRuntime.sink().emit(generation,
                                         FeedbackEvent.Type.READY, "");
@@ -292,7 +305,7 @@ public final class WakeService extends Service {
                         @Override public void onBeginning() {
                             // The user may speak over the short acknowledgement. Stopping the
                             // track here makes the ding disappear whenever they answer early.
-                            if (generation == recognitionGeneration && !speechTest) {
+                            if (generation == recognitionGeneration && attempt == asrRetries && !speechTest) {
                                 Log.i(TAG, "speech started; wake prompt continues");
                                 if (showFeedback) {
                                     FeedbackRuntime.sink().emit(generation,
@@ -302,7 +315,7 @@ public final class WakeService extends Service {
                         }
 
                         @Override public void onFinalText(String text) {
-                            if (generation != recognitionGeneration) return;
+                            if (generation != recognitionGeneration || attempt != asrRetries) return;
                             cancelAsrTimeout();
                             destroyRecognizer();
                             stopWakePrompt();
@@ -332,7 +345,7 @@ public final class WakeService extends Service {
                         }
 
                         @Override public void onRecognitionError(int error, boolean retryable) {
-                            if (generation != recognitionGeneration) return;
+                            if (generation != recognitionGeneration || attempt != asrRetries) return;
                             cancelAsrTimeout();
                             destroyRecognizer();
                             stopWakePrompt();
@@ -358,8 +371,11 @@ public final class WakeService extends Service {
                                 return;
                             }
                             if (showFeedback) {
+                                boolean noSpeech = error == AsrPolicy.ERROR_NO_MATCH
+                                        || error == AsrPolicy.ERROR_SPEECH_TIMEOUT;
                                 FeedbackRuntime.sink().emit(generation,
-                                        FeedbackEvent.Type.ASR_FAILED, "");
+                                        noSpeech ? FeedbackEvent.Type.NO_SPEECH
+                                                : FeedbackEvent.Type.ASR_FAILED, "");
                             }
                             assistantController.recognitionFailed(generation);
                             updateStatus("没有听清，请再叫我一次");
@@ -386,6 +402,7 @@ public final class WakeService extends Service {
     /** Preempt existing work, but never submit the microphone test as a user command. */
     private void beginSpeechTest() {
         if (!running) return;
+        FeedbackRuntime.dismiss();
         cancelAsrTimeout();
         destroyRecognizer();
         stopWakePrompt();
@@ -433,6 +450,7 @@ public final class WakeService extends Service {
     }
 
     private void handleTestText(String text) {
+        FeedbackRuntime.dismiss();
         cancelAsrTimeout();
         destroyRecognizer();
         stopWakePrompt();

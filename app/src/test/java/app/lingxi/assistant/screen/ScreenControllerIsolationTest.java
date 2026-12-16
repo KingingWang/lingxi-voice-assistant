@@ -103,15 +103,32 @@ public final class ScreenControllerIsolationTest {
         assertEquals(0, gate.releases);
     }
 
+    @Test public void revokedPermissionDuringHideReleasesLeaseWithoutReadingWindow() {
+        List<String> events = new ArrayList<>();
+        AtomicInteger allowed = new AtomicInteger(1);
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), () -> 0L, new FakeWindow(events), timeout -> {
+                    assertEquals(65L, timeout);
+                    allowed.set(0);
+                    return () -> events.add("restore");
+                });
+        controller.beginTask(new CancelToken(), () -> 65L, () -> true, () -> allowed.get() == 1,
+                () -> events.add("dismiss"));
+        assertThrows(SecurityException.class, controller::observe);
+        assertEquals(Collections.singletonList("restore"), events);
+    }
+
     @Test public void captureReleasesIsolationAfterTheTargetReadFailsClosed() {
         List<String> events = new ArrayList<>();
         FakeWindow window = new FakeWindow(events);
         window.pkg = "com.android.settings";
         FakeGate gate = new FakeGate(events);
         ScreenController controller = controller(window, gate);
+        controller.beginTask(new CancelToken(), () -> 5000L, () -> true, () -> true,
+                () -> events.add("dismiss"));
 
         assertThrows(ScreenSafety.ScreenSafetyException.class, controller::observe);
-        assertEquals("[isolate, package, window, restore]", events.toString());
+        assertEquals("[isolate, package, window, dismiss, restore]", events.toString());
         assertEquals(1, gate.releases);
     }
 

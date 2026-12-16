@@ -132,13 +132,7 @@ public final class WeatherService {
         Double low = optionalNumber(lows.get(index));
         Double precipitation = index < rain.size() ? optionalNumber(rain.get(index)) : null;
         String condition = wmo(number(codes.get(index)));
-        StringBuilder text = new StringBuilder(prefix(city, index))
-                .append(condition)
-                .append("，最高").append(WeatherResult.formatTemperature(number(highs.get(index))))
-                .append("℃，最低").append(WeatherResult.formatTemperature(number(lows.get(index)))).append('℃');
-        if (precipitation != null) {
-            text.append("，降水概率").append(integer(precipitation)).append('%');
-        }
+        StringBuilder text = new StringBuilder();
         if (index == 0) {
             Object currentValue = root.get("current");
             if (currentValue instanceof Map) {
@@ -152,7 +146,7 @@ public final class WeatherService {
                 }
             }
         }
-        return WeatherResult.create(text.append('。').toString(), index, city, condition,
+        return WeatherResult.create(text.toString(), index, city, condition,
                 low, high, precipitation, dataTimeMs, source);
     }
 
@@ -163,7 +157,7 @@ public final class WeatherService {
     static WeatherResult parseWttr(String body, String city, int index,
                                    long dataTimeMs, String source) throws IOException {
         Map<String, Object> root = object(body);
-        String place = city;
+        String place = city == null ? "" : city;
         List<Object> areas = list(root.get("nearest_area"));
         if (place.isEmpty() && !areas.isEmpty()) {
             Map<?, ?> area = map(areas.get(0));
@@ -180,9 +174,7 @@ public final class WeatherService {
         String condition = noon == null ? "天气未知" : wttrCondition(noon);
         Double high = optionalNumber(day.get("maxtempC"));
         Double low = optionalNumber(day.get("mintempC"));
-        StringBuilder text = new StringBuilder(prefix(place, index)).append(condition)
-                .append("，最高").append(integer(number(day.get("maxtempC"))))
-                .append("℃，最低").append(integer(number(day.get("mintempC")))).append('℃');
+        StringBuilder text = new StringBuilder();
         if (index == 0) {
             List<Object> currentValues = list(root.get("current_condition"));
             if (!currentValues.isEmpty()) {
@@ -193,13 +185,8 @@ public final class WeatherService {
                         .append('%');
             }
         }
-        return WeatherResult.create(text.append('。').toString(), index, place, condition,
+        return WeatherResult.create(text.toString(), index, place, condition,
                 low, high, null, dataTimeMs, source);
-    }
-
-    private static String prefix(String city, int index) {
-        String place = city == null || city.trim().isEmpty() ? "当前位置" : city.trim();
-        return place + new String[]{"今天", "明天", "后天"}[index];
     }
 
     private static String wttrCondition(Map<?, ?> value) throws IOException {

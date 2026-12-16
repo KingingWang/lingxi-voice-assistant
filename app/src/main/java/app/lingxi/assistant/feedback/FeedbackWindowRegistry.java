@@ -23,6 +23,7 @@ public final class FeedbackWindowRegistry {
     private FeedbackWindowRegistry() { }
 
     public static synchronized void register(String packageName, int windowId, long nowMs) {
+        prune(nowMs);
         if (packageName == null || packageName.isEmpty() || windowId < 0) {
             return;
         }
@@ -31,6 +32,7 @@ public final class FeedbackWindowRegistry {
     }
 
     public static synchronized void unregister(int windowId, long nowMs) {
+        prune(nowMs);
         String packageName = ACTIVE.remove(windowId);
         if (packageName != null) {
             RETIRED.put(windowId, new Retired(packageName, nowMs + RETIRED_MS));

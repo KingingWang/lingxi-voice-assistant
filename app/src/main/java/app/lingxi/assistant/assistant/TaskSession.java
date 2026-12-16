@@ -2,6 +2,8 @@ package app.lingxi.assistant.assistant;
 
 import app.lingxi.assistant.config.AppSettings;
 import app.lingxi.assistant.config.ConversationHistory.Source;
+import app.lingxi.assistant.feedback.FeedbackEvent;
+import app.lingxi.assistant.feedback.FeedbackPrivacy;
 import app.lingxi.assistant.llm.CancelToken;
 
 import java.util.concurrent.Future;
@@ -21,6 +23,9 @@ final class TaskSession {
     final boolean visual;
     boolean confirmationOnly, completed;
     boolean review, reviewAnnounced;
+    boolean privateReply;
+    FeedbackEvent.Type outcome;
+    static final String TOOL_PREFIX = "工具结果（仅供参考）：";
     int nativeCalls;
     String search = "";
     private String toolSummary = "";
@@ -46,13 +51,20 @@ final class TaskSession {
     /** Retain just the latest known outcome, never the tool call, image or node binding. */
     void result(Effect outcome, String text) {
         effect = outcome;
-        toolSummary = ExecutionPolicy.containsImageData(text) ? "" : ExecutionPolicy.speech(text);
+        boolean image = ExecutionPolicy.containsImageData(text);
+        // NewsService puts source links on separate lines. Keep them in the model's tool
+        // message, but check the complete, untruncated local summary without these lines.
+        if (outcome == Effect.INFO && text != null && text.indexOf('\n') >= 0) {
+            text = text.replaceAll("(?m)^https?://\\S+$", "").replaceAll("\\n+", " ");
+        }
+        privateReply = image || FeedbackPrivacy.isSensitive(text);
+        toolSummary = image ? "" : ExecutionPolicy.speech(text);
     }
 
     String historyReply(String reply) {
         if (token.isCancelled() || effect == Effect.REJECTED || effect == Effect.UNKNOWN) return "";
         if (completed) return reply;
-        return toolSummary.isEmpty() ? "" : "工具结果（仅供参考）：" + toolSummary;
+        return toolSummary.isEmpty() ? "" : TOOL_PREFIX + toolSummary;
     }
 
     String informationSpeech() {
@@ -61,9 +73,10 @@ final class TaskSession {
 
     /** Provenance for local read-back only; the model still sees plain user/assistant text. */
     Source historySource() {
-        if (token.isCancelled() || effect == Effect.REJECTED || effect == Effect.UNKNOWN) {
+        if (privateReply || token.isCancelled() || effect == Effect.REJECTED || effect == Effect.UNKNOWN) {
             return Source.NOT_REPEATABLE;
         }
+        if (review || nativeCalls > 0) return Source.ACTION_RECEIPT;
         if (completed || effect == Effect.VERIFIED) return Source.ANSWER;
         if (effect == Effect.INFO) return Source.LOCAL_INFO;
         if (effect == Effect.SENT) return Source.ACTION_RECEIPT;

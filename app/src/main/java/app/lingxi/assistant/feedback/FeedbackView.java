@@ -2,8 +2,8 @@ package app.lingxi.assistant.feedback;
 
 import android.content.Context;
 import android.graphics.drawable.GradientDrawable;
-import android.text.TextPaint;
 import android.text.StaticLayout;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.ImageView;
@@ -16,12 +16,15 @@ import app.lingxi.assistant.ui.TvUi;
 /** Pure renderer for capsule, subtitle and weather card. It never interprets intent. */
 public final class FeedbackView extends LinearLayout {
     private static final int BACKGROUND = 0xD9101418;
-    private static final int TEXT = 0xFFF5F7F8;
-    private static final int ACCENT = 0xFF80CBC4;
-    private static final int WARNING = 0xFFFFD54F;
+    private static final int TEXT = TvUi.COLOR_TEXT;
+    private static final int ACCENT = TvUi.COLOR_ACCENT;
+    private static final int WARNING = TvUi.COLOR_WARN;
+    private final TextView measurement;
+    private boolean capsule;
 
     public FeedbackView(Context context) {
         super(context);
+        measurement = TvUi.text(context, "", 34f, TEXT);
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER_VERTICAL);
         setClickable(false);
@@ -39,7 +42,19 @@ public final class FeedbackView extends LinearLayout {
         removeAllViews();
     }
 
+    @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        if (capsule) {
+            int limit = (int) (getResources().getDisplayMetrics().widthPixels * 0.60f);
+            if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+                    || MeasureSpec.getSize(widthMeasureSpec) > limit) {
+                widthMeasureSpec = MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST);
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+    }
+
     public void renderCapsule(String primary, String secondary) {
+        capsule = true;
         removeAllViews();
         setBackground(background(24f));
         int paddingH = TvUi.dp(getContext(), 16);
@@ -63,6 +78,7 @@ public final class FeedbackView extends LinearLayout {
     }
 
     public void renderSubtitle(String primary, String secondary, int textSp) {
+        capsule = false;
         removeAllViews();
         setBackground(background(12f));
         int paddingH = TvUi.dp(getContext(), 24);
@@ -72,11 +88,13 @@ public final class FeedbackView extends LinearLayout {
             addView(label(secondary, 20f, ACCENT));
         }
         TextView body = label(primary, textSp, TEXT);
-        body.setMaxLines(3);
+        body.setMaxLines(secondary == null || secondary.isEmpty() ? 3 : 2);
+        body.setEllipsize(null);
         addView(body, TvUi.fill());
     }
 
     public void renderWeather(FeedbackEvent.WeatherCard card) {
+        capsule = false;
         removeAllViews();
         setBackground(background(12f));
         int paddingH = TvUi.dp(getContext(), 24);
@@ -101,12 +119,12 @@ public final class FeedbackView extends LinearLayout {
 
     /** Same TextPaint/StaticLayout measurement used by the subtitle pager. */
     public int lineCount(String text, int widthPx, int textSp) {
-        TextPaint paint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
-        paint.setTextSize(android.util.TypedValue.applyDimension(
-                android.util.TypedValue.COMPLEX_UNIT_SP, textSp,
-                getResources().getDisplayMetrics()));
-        StaticLayout layout = StaticLayout.Builder.obtain(text, 0, text.length(), paint, widthPx)
+        measurement.setTextSize(textSp);
+        StaticLayout layout = StaticLayout.Builder.obtain(text, 0, text.length(),
+                        measurement.getPaint(), widthPx)
                 .setAlignment(android.text.Layout.Alignment.ALIGN_NORMAL)
+                .setBreakStrategy(measurement.getBreakStrategy())
+                .setHyphenationFrequency(measurement.getHyphenationFrequency())
                 .setIncludePad(false)
                 .setLineSpacing(0f, 1f)
                 .build();
@@ -118,6 +136,8 @@ public final class FeedbackView extends LinearLayout {
         view.setSaveEnabled(false);
         view.setFocusable(false);
         view.setClickable(false);
+        view.setMaxLines(1);
+        view.setEllipsize(TextUtils.TruncateAt.END);
         view.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         return view;
     }

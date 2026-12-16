@@ -34,7 +34,6 @@ public final class FeedbackController implements FeedbackSink {
     private static final int PHASE_WAKING = 1;
     private static final int PHASE_READY = 2;
     private static final int PHASE_LISTENING = 3;
-    private static final int PHASE_ASR_RETRY = 4;
     private static final int PHASE_RECOGNIZED = 5;
     private static final int PHASE_TERMINAL = 100;
 
@@ -127,7 +126,7 @@ public final class FeedbackController implements FeedbackSink {
 
     private void accept(long generation, FeedbackEvent.Type type, String payload,
                         FeedbackEvent.WeatherCard weather, long speechId) {
-        if (generation != activeGeneration || type == null) {
+        if (activeGeneration < 0 || generation != activeGeneration || type == null) {
             return;
         }
         FeedbackEvent event = new FeedbackEvent(sessionId, generation, ++sequence, type,
@@ -156,8 +155,7 @@ public final class FeedbackController implements FeedbackSink {
                 status(preference, "已唤醒", event.speechId, false, 0L);
                 break;
             case READY:
-                if ((state.mode == RenderState.Mode.NONE || "已唤醒".equals(state.primary))
-                        && advance(PHASE_READY)) {
+                if (advance(PHASE_READY)) {
                     status(preference, "我在听，您说", event.speechId, false, 0L);
                 }
                 break;
@@ -167,7 +165,9 @@ public final class FeedbackController implements FeedbackSink {
                 }
                 break;
             case ASR_RETRY:
-                if (advance(PHASE_ASR_RETRY)) {
+                if (phase < PHASE_RECOGNIZED) {
+                    // The next attempt is allowed to become ready and start listening again.
+                    phase = PHASE_WAKING;
                     status(preference, "没听清，请再说一次", event.speechId, false, 0L);
                 }
                 break;
@@ -182,14 +182,10 @@ public final class FeedbackController implements FeedbackSink {
                 }
                 break;
             case QUERY_WEATHER:
-                cancelProcessing();
-                specific = true;
-                status(preference, "正在查天气", event.speechId, false, 0L);
+                scheduleQuery(generation, "正在查天气");
                 break;
             case QUERY_NEWS:
-                cancelProcessing();
-                specific = true;
-                status(preference, "正在找新闻", event.speechId, false, 0L);
+                scheduleQuery(generation, "正在找新闻");
                 break;
             case QUERY_DONE:
                 cancelProcessing();
@@ -253,6 +249,9 @@ public final class FeedbackController implements FeedbackSink {
             case TIMEOUT:
                 terminalStatus(preference, "等待时间太长，已停止", event.speechId);
                 break;
+            case UNCONFIRMED:
+                terminalStatus(preference, "指令已发出，没能确认结果", event.speechId);
+                break;
             case TASK_FINISHED:
                 finished = true;
                 cancelProcessing();
@@ -294,6 +293,7 @@ public final class FeedbackController implements FeedbackSink {
             case FAILED:
             case REJECTED:
             case TIMEOUT:
+            case UNCONFIRMED:
                 return true;
             default:
                 return false;
@@ -301,21 +301,29 @@ public final class FeedbackController implements FeedbackSink {
     }
 
     private void scheduleProcessing(long generation) {
+        scheduleStatus(generation, "正在处理", PROCESSING_DELAY_MS);
+    }
+
+    private void scheduleQuery(long generation, String text) {
+        specific = true;
+        scheduleStatus(generation, text, 150L);
+    }
+
+    private void scheduleStatus(long generation, String text, long delayMs) {
         cancelProcessing();
         long token = ++processingToken;
         schedule(() -> {
-            if (generation != activeGeneration || token != processingToken || terminal) {
+            if (generation != activeGeneration || token != processingToken || terminal || finished) {
                 return;
             }
-            FeedbackSettings preference = settings.settings();
-            status(preference, "正在处理", 0L, false, 0L);
-        }, PROCESSING_DELAY_MS);
+            status(settings.settings(), text, 0L, false, 0L);
+        }, delayMs);
     }
 
     private void answer(FeedbackSettings preference, String payload, String label,
                         long speechId, boolean voiceUnavailable) {
-        cancelProcessing();
-        expiryToken++;
+        cancelTimers();
+        echo = "";
         expiryPending = false;
         terminal = true;
         phase = PHASE_TERMINAL;
@@ -327,9 +335,11 @@ public final class FeedbackController implements FeedbackSink {
         if (preference.subtitles) {
             String secondary = voiceUnavailable ? "语音暂不可用，请看屏幕" : label;
             publish(RenderState.Mode.SUBTITLE, safe, secondary, null, speechId, true);
+            // If no window could be mounted, the Android page timer will never fire.
+            scheduleExpiry(activeGeneration, SubtitlePolicy.MAX_TOTAL_MS);
         } else if (preference.status) {
             publish(RenderState.Mode.CAPSULE,
-                    voiceUnavailable ? "语音暂不可用，请看屏幕" : label,
+                    voiceUnavailable ? "语音暂不可用" : label,
                     "", null, speechId, true);
             scheduleExpiry(activeGeneration, ERROR_MS);
         } else {
@@ -347,7 +357,8 @@ public final class FeedbackController implements FeedbackSink {
     }
 
     private void terminalStatus(FeedbackSettings preference, String text, long speechId) {
-        cancelProcessing();
+        cancelTimers();
+        echo = "";
         terminal = true;
         phase = PHASE_TERMINAL;
         specific = true;

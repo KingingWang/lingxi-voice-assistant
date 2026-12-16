@@ -37,6 +37,7 @@ public final class ScreenController {
     private static final long AWAIT_POLL_MS = 25L;
     /** A window event starts a short quiet period; the first event alone is not completion. */
     private static final long AWAIT_QUIET_MS = 250L;
+    private static final long MAX_SETTLE_MS = 600L;
     /** Feedback must be confirmed hidden before the first target-window read. */
     private static final long CAPTURE_ISOLATION_TIMEOUT_MS = 150L;
     /** Kept free on every capture so the model call still has time budget afterwards. */
@@ -185,6 +186,8 @@ public final class ScreenController {
     private CancelToken token;
     private LongSupplier remainingMs;
     private BooleanSupplier consumeAction;
+    private BooleanSupplier authorized = () -> true;
+    private Runnable sensitiveWindow = () -> { };
     // Prefetch captures run on the controller's capture executor while the task worker reads
     // and releases frames, so all frame state is published through volatile fields.
     private volatile NodeIndex lastObservedNodes;
@@ -227,7 +230,15 @@ public final class ScreenController {
      */
     public void beginTask(CancelToken token, LongSupplier remainingMs,
                           BooleanSupplier consumeAction) {
+        beginTask(token, remainingMs, consumeAction, () -> true, () -> { });
+    }
+
+    public void beginTask(CancelToken token, LongSupplier remainingMs,
+                          BooleanSupplier consumeAction, BooleanSupplier authorized,
+                          Runnable sensitiveWindow) {
         beginTask(null, token, remainingMs, consumeAction);
+        this.authorized = authorized;
+        this.sensitiveWindow = sensitiveWindow;
     }
 
     /** Invalidates queued bridge work immediately on a new wake. */
@@ -295,9 +306,7 @@ public final class ScreenController {
             }
             long sequence = window.changeSequence();
             long started = clock.now();
-            if (token != null) {
-                token.check();
-            }
+            checkPermission();
             String image = encodeForModel(shell.runScreenshot(screenshotTimeoutMs()));
             if (token != null) {
                 token.check();
@@ -315,6 +324,9 @@ public final class ScreenController {
                     + "ms actionableNodes=" + nodes.getNodes().size()
                     + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial"));
             return observation;
+        } catch (ScreenSafety.ScreenSafetyException blocked) {
+            sensitiveWindow.run();
+            throw blocked;
         } finally {
             // The screenshot stream is fully drained before this point, so feedback may be
             // restored without extending isolation into the later HTTP request.
@@ -339,12 +351,15 @@ public final class ScreenController {
         CaptureLease isolation;
         try {
             isolation = acquireIsolation();
+        } catch (CancelToken.CancelledException cancelled) {
+            throw cancelled;
         } catch (RuntimeException unavailable) {
             // Never reuse a frame when the current target window cannot be read cleanly.
             return false;
         }
         try {
-            if (window.changeSequence() != lastObservationSequence) {
+            if (clock.now() - lastObservationAtMs > ScreenPulse.SCREENSHOT_REUSE_WINDOW_MS
+                    || window.changeSequence() != lastObservationSequence) {
                 return false;
             }
             return isSameWindow(frame.getPackageName(), frame.getWindowId());
@@ -401,6 +416,7 @@ public final class ScreenController {
                     NormalizedCoordinates.toNormalized(center[1], displayHeight));
             Log.i(TAG, "touch node " + id + " at " + center[0] + "," + center[1]
                     + " display=" + displayWidth + "x" + displayHeight);
+            checkPermission();
             shell.run(RootCommands.tap(center[0], center[1]), COMMAND_TIMEOUT_MS);
             return "已触屏点击节点 " + id;
         });
@@ -416,6 +432,7 @@ public final class ScreenController {
             requireTapAllowed(normalizedX, normalizedY);
             Log.i(TAG, "touch coordinate at " + x + "," + y
                     + " display=" + displayWidth + "x" + displayHeight);
+            checkPermission();
             shell.run(RootCommands.tap(x, y), COMMAND_TIMEOUT_MS);
             return "已点击 (" + x + "," + y + ")";
         });
@@ -432,6 +449,7 @@ public final class ScreenController {
             int endY = NormalizedCoordinates.toPixel(y2, displayHeight);
             requireTargetVerifiable(startX, startY);
             requireTargetVerifiable(endX, endY);
+            checkPermission();
             shell.run(RootCommands.swipe(startX, startY, endX, endY, 350), COMMAND_TIMEOUT_MS);
             return "已滑动";
         });
@@ -443,6 +461,7 @@ public final class ScreenController {
         // No key escapes the bound-frame gate: back/home are navigation, not a license to
         // act without a verified, safe window behind the frame the model saw.
         return guarded(() -> {
+            checkPermission();
             shell.run(RootCommands.key(normalized), COMMAND_TIMEOUT_MS);
             return "已按键 " + normalized;
         });
@@ -464,6 +483,10 @@ public final class ScreenController {
             // so a later action can never be bound to a pre-action frame.
             discardFrameCache();
             return result;
+        } catch (ScreenSafety.ScreenSafetyException blocked) {
+            discardFrameCache();
+            sensitiveWindow.run();
+            throw blocked;
         } finally {
             isolation.close();
         }
@@ -488,8 +511,7 @@ public final class ScreenController {
         if (remaining != null) {
             limit = Math.min(limit, Math.max(0L, remaining.getAsLong()));
         }
-        long startSequence = window.changeSequence();
-        long observedSequence = startSequence;
+        long observedSequence = window.changeSequence();
         long quietDeadline = Long.MAX_VALUE;
         long deadline = clock.now() + limit;
         while (clock.now() < deadline) {
@@ -498,6 +520,10 @@ public final class ScreenController {
             }
             long sequence = window.changeSequence();
             if (sequence != observedSequence) {
+                // A player may keep reporting progress indefinitely after changing pages.
+                if (quietDeadline == Long.MAX_VALUE) {
+                    deadline = Math.min(deadline, clock.now() + MAX_SETTLE_MS);
+                }
                 observedSequence = sequence;
                 quietDeadline = Math.min(deadline, clock.now() + AWAIT_QUIET_MS);
             }
@@ -528,6 +554,10 @@ public final class ScreenController {
         CaptureLease isolation = acquireIsolation();
         try {
             assertObservationAllowedNow();
+        } catch (ScreenSafety.ScreenSafetyException blocked) {
+            discardFrameCache();
+            sensitiveWindow.run();
+            throw blocked;
         } finally {
             isolation.close();
         }
@@ -535,6 +565,7 @@ public final class ScreenController {
 
     private void assertObservationAllowedNow() {
         assertSafeWindow();
+        checkPermission();
         Observation frame = lastObservation;
         if (frame == null || !isSameWindow(frame.getPackageName(), frame.getWindowId())) {
             discardFrameCache();
@@ -544,10 +575,27 @@ public final class ScreenController {
 
     private CaptureLease acquireIsolation() {
         CaptureGate gate = captureGate != null ? captureGate : globalCaptureGate;
-        if (gate == null) {
-            return NO_ISOLATION;
+        long timeout = remainingMs == null ? CAPTURE_ISOLATION_TIMEOUT_MS
+                : Math.min(CAPTURE_ISOLATION_TIMEOUT_MS, remainingMs.getAsLong());
+        if (timeout <= 0) throw new IllegalStateException("screen deadline reached");
+        CaptureLease lease = gate == null ? NO_ISOLATION : gate.acquire(timeout);
+        try {
+            // Revocation/new wake can race the UI acknowledgement. Don't even read the
+            // window if that happened, and don't leak the suppression lease on failure.
+            checkPermission();
+            return lease;
+        } catch (RuntimeException cancelled) {
+            lease.close();
+            throw cancelled;
         }
-        return gate.acquire(CAPTURE_ISOLATION_TIMEOUT_MS);
+    }
+
+    private void checkPermission() {
+        if (token != null) token.check();
+        if (!authorized.getAsBoolean()) throw new SecurityException("screen permission revoked");
+        if (remainingMs != null && remainingMs.getAsLong() <= 0) {
+            throw new IllegalStateException("screen deadline reached");
+        }
     }
 
     /** Fail closed when nodes/package cannot be inspected; never blind-tap a system window. */

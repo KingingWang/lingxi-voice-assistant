@@ -107,6 +107,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        settingsView.closeFeedbackPreview();
         unregisterReceiver(statusReceiver);
         super.onStop();
     }

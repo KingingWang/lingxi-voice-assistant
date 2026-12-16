@@ -52,15 +52,12 @@ public final class AssistantController {
     private final Context context;
     private final AppSettings settings;
     private final SharjeckClient nativeClient;
-    private final ConversationHistory history = new ConversationHistory();
+    private final RecentConversation history = new RecentConversation();
     private final RemoteTools tools = new RemoteTools();
     private final InformationServices information;
     private final Map<String, String> directCommands;
     private final FeedbackSink feedback;
-    private String scope = "";
-    private long lastTurn;
     private long speechSequence;
-    private boolean repeatBlocked;
     private String template, capabilities;
     private TaskSession current;
     private AndroidPort port;
@@ -119,6 +116,7 @@ public final class AssistantController {
                 return;
             }
         }
+        history.blockRepeat();
         task.budget = new TaskBudget(task.clock.getAsLong());
         AndroidPort device = port != null ? port : new AndroidPort(task);
         port = device;
@@ -131,22 +129,11 @@ public final class AssistantController {
 
     /** Local read-back path: no model, tool, MCP, information request, action or history write. */
     private void handleRepeat(TaskSession task, IntentRouter.RepeatKind kind) {
-        prepareHistory(task);
-        ConversationHistory.Turn latest = repeatBlocked ? null : history.latest();
-        String text;
-        if (latest == null || latest.source == ConversationHistory.Source.NOT_REPEATABLE) {
-            text = "刚才没有可以重复的回答。";
-        } else if (latest.source == ConversationHistory.Source.ACTION_RECEIPT) {
-            text = "刚才已经发出指令，结果还没有确认。";
-        } else {
-            text = FeedbackPrivacy.answer(latest.assistant);
-            if (text.isEmpty()) {
-                text = "刚才没有可以重复的回答。";
-            }
-        }
+        if (port != null) port.closeScreen();
+        String text = history.readBack(task);
         long speechId = ++speechSequence;
         if (kind == IntentRouter.RepeatKind.REDISPLAY) {
-            if (FeedbackRuntime.canShowSubtitles()) {
+            if (FeedbackRuntime.canShowSubtitles(task.generation)) {
                 feedback.emitSpeech(task.generation, FeedbackEvent.Type.REPEAT, text, speechId);
             } else {
                 String notice = "现在不能显示字幕，您可以说再说一遍。";
@@ -160,21 +147,27 @@ public final class AssistantController {
                             : FeedbackEvent.Type.VOICE_UNAVAILABLE, text, speechId);
         }
         feedback.emit(task.generation, FeedbackEvent.Type.TASK_FINISHED, "");
+        status(task, "正在等待唤醒");
         terminate(false);
     }
 
     /** Family memory reset also invalidates the local read-back source. */
     public synchronized void clearHistory() {
         history.clear();
-        repeatBlocked = false;
+        if (current != null) terminate(true);
+        FeedbackRuntime.dismiss();
     }
 
     public synchronized void finish(long generation) {
-        if (active(generation)) terminate(true);
+        if (active(generation)) {
+            feedback.emit(generation, FeedbackEvent.Type.DISMISS, "");
+            terminate(true);
+        }
     }
 
     public synchronized void recognitionFailed(long generation) {
         if (!active(generation)) return;
+        history.blockRepeat();
         terminate(true);
         nativeClient.speak("没听清，请再叫我一次。");
     }
@@ -231,32 +224,18 @@ public final class AssistantController {
         }
         boolean delivered = reply.isEmpty() || nativeClient.speak(reply);
         long speechId = ++speechSequence;
-        if (!reply.isEmpty()) {
+        if (task.outcome != null) {
+            feedback.emit(task.generation, task.outcome, "");
+        } else if (!reply.isEmpty()) {
             feedback.emitSpeech(task.generation,
                     delivered ? FeedbackEvent.Type.ANSWER
-                            : FeedbackEvent.Type.VOICE_UNAVAILABLE, reply, speechId);
+                            : FeedbackEvent.Type.VOICE_UNAVAILABLE,
+                    task.privateReply ? "" : FeedbackPrivacy.answer(reply), speechId);
         }
-        String historyReply = task.historyReply(reply);
-        if (delivered && !historyReply.isEmpty()) {
-            prepareHistory(task);
-            history.add(user, historyReply, task.historySource());
-            lastTurn = task.clock.getAsLong();
-            repeatBlocked = false;
-        } else {
-            // The newest turn is not repeatable; never fall back to an older private reply.
-            repeatBlocked = true;
-        }
+        history.complete(task, user, reply, delivered);
         feedback.emit(task.generation, FeedbackEvent.Type.TASK_FINISHED, "");
         status(task, delivered ? "正在等待唤醒" : "播报不可用，请检查语音服务");
         terminate(false);
-    }
-
-    private void prepareHistory(TaskSession task) {
-        if (!scope.equals(task.settings.scope) || task.clock.getAsLong() - lastTurn >= 120_000L) {
-            history.clear();
-            repeatBlocked = false;
-            scope = task.settings.scope;
-        }
     }
 
     private synchronized void remind(TaskSession task) {
@@ -272,10 +251,12 @@ public final class AssistantController {
 
     private synchronized void expire(TaskSession task) {
         if (current != task || task.remaining() > 0) return;
-        repeatBlocked = true;
-        feedback.emit(task.generation, FeedbackEvent.Type.TIMEOUT, "");
+        history.blockRepeat();
+        boolean submitted = task.effect == TaskSession.Effect.SENT;
+        feedback.emit(task.generation, submitted ? FeedbackEvent.Type.UNCONFIRMED
+                : FeedbackEvent.Type.TIMEOUT, "");
         terminate(true);
-        nativeClient.speak("这次操作时间太长，已经停止。");
+        nativeClient.speak(submitted ? "指令已发出，没能确认结果。" : "这次操作时间太长，已经停止。");
         status(task, "操作超时，正在等待唤醒");
     }
 
@@ -302,7 +283,9 @@ public final class AssistantController {
             if (windows != null) windows.getDefaultDisplay().getRealMetrics(metrics);
             screen = new ScreenController(metrics.widthPixels, metrics.heightPixels);
             screen.beginTask(task.token, () -> task.budget == null ? 6000L : task.remaining(),
-                    () -> task.budget.tryScreenAction(task.clock.getAsLong()));
+                    () -> task.budget.tryScreenAction(task.clock.getAsLong()),
+                    () -> settings.mayShareScreen(task.settings),
+                    () -> feedback.emit(task.generation, FeedbackEvent.Type.DISMISS, ""));
             frames = new FrameSlot<>(captures,
                     () -> !task.token.isCancelled() && gate.isActive(task.generation),
                     () -> {
@@ -359,8 +342,7 @@ public final class AssistantController {
             List<ConversationHistory.Turn> previous;
             synchronized (AssistantController.this) {
                 task.check();
-                prepareHistory(task);
-                previous = history.snapshot();
+                previous = history.snapshot(task);
             }
             return Messages.initial(template, capabilities, () -> InstalledApps.prompt(context),
                     memory.prompt(), previous, user);

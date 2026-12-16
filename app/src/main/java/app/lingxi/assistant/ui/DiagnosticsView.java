@@ -74,7 +74,7 @@ public final class DiagnosticsView extends ScrollView {
                 "开启后唤醒时会预采集，每次助手模型请求都尝试发送当前画面和可点击节点。");
         FeedbackRuntime.Diagnostic feedback = FeedbackRuntime.diagnostic();
         if (feedback == FeedbackRuntime.Diagnostic.DISABLED
-                && settings.getFeedbackSettings().enabled) {
+                && settings.getFeedbackSettings().showsAnything()) {
             feedback = FeedbackRuntime.Diagnostic.WAITING_FOR_ACCESSIBILITY;
         }
         String feedbackState;
@@ -90,6 +90,11 @@ public final class DiagnosticsView extends ScrollView {
                 feedbackState = "本次挂载失败";
                 feedbackColor = TvUi.COLOR_WARN;
                 feedbackDetail = "屏幕提示不可用，语音仍可用；不会自动调整音量。";
+                break;
+            case REMOVAL_FAILED:
+                feedbackState = "无法确认提示已关闭";
+                feedbackColor = TvUi.COLOR_WARN;
+                feedbackDetail = "为保护隐私，已暂停屏幕提示、截图和屏幕操作。语音仍可用，请重启灵犀进程。";
                 break;
             case WAITING_FOR_ACCESSIBILITY:
                 feedbackState = "等待无障碍服务";

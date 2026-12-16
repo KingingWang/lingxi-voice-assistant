@@ -30,6 +30,8 @@ public final class CaptureCoordinator {
     private final Set<Long> confirmed = new HashSet<>();
     private long nextId;
     private Host host;
+    private long hostVersion;
+    private boolean unsafeWindow;
 
     CaptureCoordinator() { }
 
@@ -37,34 +39,32 @@ public final class CaptureCoordinator {
         return INSTANCE;
     }
 
-    /** Main-thread registration. A new host is hidden immediately while isolation is active. */
+    /** A new host starts unmounted and cannot render during an active lease. */
     public synchronized void setHost(Host value) {
-        if (value == null) {
-            host = null;
-            confirmed.addAll(active);
-            notifyAll();
-            return;
-        }
+        if (host == value) return;
         host = value;
-        if (value != null) {
-            for (Long id : active) {
-                value.requestHide(id);
-            }
-        }
+        hostVersion++;
+        notifyAll();
     }
 
     /** Removes only the matching current host; an old instance cannot detach a newer one. */
     public synchronized void clearHost(Host value) {
-        if (host != value) {
-            return;
-        }
-        host = null;
-        confirmed.addAll(active);
+        if (host == value) setHost(null);
+    }
+
+    /** A detached service can't attest to a failed WindowManager removal. Fail closed
+     * for this process rather than trusting a later host or a late frame callback. */
+    public synchronized void removalFailed() {
+        unsafeWindow = true;
         notifyAll();
     }
 
+    synchronized boolean isQuarantined() {
+        return unsafeWindow;
+    }
+
     public synchronized boolean canShow() {
-        return active.isEmpty();
+        return !unsafeWindow && active.isEmpty();
     }
 
     public synchronized boolean isActive(long captureId) {
@@ -72,56 +72,49 @@ public final class CaptureCoordinator {
     }
 
     /** Called by the host after its window is actually removed and frame callbacks elapsed. */
-    public synchronized void confirmHidden(long captureId) {
-        if (active.contains(captureId)) {
+    public synchronized void confirmHidden(Host owner, long captureId) {
+        if (host == owner && !unsafeWindow && active.contains(captureId)) {
             confirmed.add(captureId);
             notifyAll();
         }
     }
 
     public Lease acquire(long timeoutMs) {
+        long deadline = System.nanoTime() + Math.max(0L, timeoutMs) * 1_000_000L;
         long id;
         Host current;
+        long version;
         synchronized (this) {
+            if (unsafeWindow) throw new IsolationException("feedback window removal failed");
             id = ++nextId;
             active.add(id);
             current = host;
+            version = hostVersion;
         }
-        if (current == null) {
-            return new LeaseImpl(id);
-        }
-        current.requestHide(id);
-        long deadline = System.nanoTime() + Math.max(0L, timeoutMs) * 1_000_000L;
-        synchronized (this) {
-            while (active.contains(id) && !confirmed.contains(id)) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0L) {
-                    active.remove(id);
-                    confirmed.remove(id);
-                    boolean restore = active.isEmpty() && host != null;
-                    Host restoreHost = host;
-                    if (restore) {
-                        restoreHost.requestRestore(id);
+        Lease lease = new LeaseImpl(id);
+        if (current == null) return lease;
+        boolean acquired = false;
+        try {
+            current.requestHide(id);
+            synchronized (this) {
+                while (version == hostVersion && !unsafeWindow) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) break;
+                    if (confirmed.remove(id)) {
+                        acquired = true;
+                        return lease;
                     }
-                    throw new IsolationException("feedback hide was not confirmed in time");
-                }
-                try {
-                    long millis = remaining / 1_000_000L;
-                    int nanos = (int) (remaining % 1_000_000L);
-                    wait(millis, nanos);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    active.remove(id);
-                    confirmed.remove(id);
-                    if (active.isEmpty() && host != null) {
-                        host.requestRestore(id);
-                    }
-                    throw new IsolationException("feedback isolation interrupted");
+                    wait(remaining / 1_000_000L, (int) (remaining % 1_000_000L));
                 }
             }
-            confirmed.remove(id);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException ignored) {
+            // The host is optional. Its failure must not authorize a capture.
+        } finally {
+            if (!acquired) lease.close();
         }
-        return new LeaseImpl(id);
+        throw new IsolationException("feedback hide was not confirmed");
     }
 
     private final class LeaseImpl implements Lease {
@@ -145,12 +138,16 @@ public final class CaptureCoordinator {
                 closed = true;
                 active.remove(id);
                 confirmed.remove(id);
-                if (active.isEmpty()) {
+                if (canShow()) {
                     restoreHost = host;
                 }
             }
             if (restoreHost != null) {
-                restoreHost.requestRestore(id);
+                try {
+                    restoreHost.requestRestore(id);
+                } catch (RuntimeException ignored) {
+                    // A UI failure must not turn an already sent action into a failed action.
+                }
             }
         }
     }

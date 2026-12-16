@@ -54,21 +54,33 @@ public final class WeatherServiceTest {
     }
 
     @Test public void invalidOrDangerousDisplayFieldsAreDroppedWithoutInventingData() throws Exception {
-        // Inverted temperatures must not reach the card; the raw tool text is unchanged.
+        // Invalid fields must not leak through the spoken/text fallback either.
         WeatherResult inverted = WeatherService.parseOpenMeteo(
                 "{\"daily\":{\"weather_code\":[0],\"temperature_2m_max\":[-5],"
                         + "\"temperature_2m_min\":[3],\"precipitation_probability_max\":[140]}}",
                 "测试市", 0);
         assertFalse(inverted.hasTemperature());
         assertFalse(inverted.hasPrecipitation());
+        assertEquals("测试市今天晴。", inverted.text());
 
         // A city that is really an IP address or a coordinate pair is not a place name.
         WeatherResult geo = WeatherService.parseOpenMeteo(bodyWithNoCity(), "12.34, 56.78", 0);
         assertEquals("", geo.city());
+        assertFalse(geo.text().contains("12.34"));
         WeatherResult ip = WeatherService.parseOpenMeteo(bodyWithNoCity(), "203.0.113.7", 0);
         assertEquals("", ip.city());
+        assertFalse(ip.text().contains("203.0.113.7"));
         WeatherResult noCity = WeatherService.parseOpenMeteo(bodyWithNoCity(), null, 0);
         assertEquals("", noCity.city());
+    }
+
+    @Test public void missingTemperaturesDoNotEraseOtherValidFieldsOrBecomeZero() throws Exception {
+        WeatherResult result = WeatherService.parseOpenMeteo(
+                "{\"daily\":{\"weather_code\":[61],\"temperature_2m_max\":[null],"
+                        + "\"temperature_2m_min\":[-3],\"precipitation_probability_max\":[0]}}",
+                "测试市", 0);
+        assertFalse(result.hasTemperature());
+        assertEquals("测试市今天有小雨，降水概率0%。", result.text());
     }
 
     private static String bodyWithNoCity() {

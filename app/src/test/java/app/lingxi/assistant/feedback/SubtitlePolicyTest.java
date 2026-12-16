@@ -58,6 +58,25 @@ public final class SubtitlePolicyTest {
             total += page.durationMs;
         }
         assertTrue(total <= SubtitlePolicy.MAX_TOTAL_MS);
-        assertTrue(pages.get(pages.size() - 1).text.contains(SubtitlePolicy.LONG_NOTICE));
+        assertEquals(SubtitlePolicy.LONG_NOTICE, pages.get(pages.size() - 1).text);
+    }
+
+    @Test public void aPageBoundaryCannotSeparateANumberFromItsSignOrUnit() {
+        for (String value : new String[]{"−3℃", "12:30", "80%", "-12.5℃"}) {
+            String text = "一二三四五六七八九" + value + "请注意";
+            List<SubtitlePolicy.Page> pages = SubtitlePolicy.paginate(text, 50, 1, false, TEN_CHARS);
+            assertEquals("一二三四五六七八九", pages.get(0).text);
+            assertTrue(pages.get(1).text.startsWith(value));
+        }
+    }
+
+    @Test public void compressingSeveralLongPagesNeverRoundsAboveTheBudget() {
+        for (int n = 220; n <= 240; n++) {
+            String text = String.join("", java.util.Collections.nCopies(n, "甲"));
+            List<SubtitlePolicy.Page> pages = SubtitlePolicy.paginate(text, 100, 2, true, TEN_CHARS);
+            long total = 0;
+            for (SubtitlePolicy.Page page : pages) total += page.durationMs;
+            assertTrue(total <= SubtitlePolicy.MAX_TOTAL_MS);
+        }
     }
 }
