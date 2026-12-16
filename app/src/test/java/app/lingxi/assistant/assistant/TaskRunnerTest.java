@@ -28,6 +28,8 @@ public class TaskRunnerTest {
         IOException weatherError, newsError;
         boolean repeat, late;
         long now;
+        List<Map<String, Object>> lastMessages;
+        List<ToolSpec> lastTools;
 
         Device(boolean configured) {
             AppSettings.Snapshot config = new AppSettings.Snapshot(configured
@@ -46,7 +48,11 @@ public class TaskRunnerTest {
         @Override public boolean remember(String text) { saves++; return true; }
         @Override public void extend() { task.budget.extendForVideo(); }
         @Override public void awaitChange(long ms) { now += ms; }
-        @Override public List<Map<String, Object>> initial(String user) { return new ArrayList<>(); }
+        @Override public List<Map<String, Object>> initial(String user) {
+            List<Map<String, Object>> messages = new ArrayList<>();
+            messages.add(Messages.text("user", user));
+            return messages;
+        }
         @Override public Map<String, McpTool> discover(String user) {
             discovery++;
             return Collections.emptyMap();
@@ -66,6 +72,8 @@ public class TaskRunnerTest {
         @Override public ChatResponse ask(List<Map<String, Object>> messages,
                                            List<ToolSpec> tools) throws IOException {
             requests++;
+            lastMessages = messages;
+            lastTools = tools;
             if (late) task.token.cancel();
             if (finalResponse != null && requests > 1) return finalResponse;
             if (response == null || (!repeat && requests > 1)) throw new IOException("network");
@@ -88,25 +96,29 @@ public class TaskRunnerTest {
         }
     }
 
-    @Test public void directInformationToolsReturnTextAndKeepToolResults() {
+    @Test public void obviousInformationIsPrefetchedBeforeOneModelCall() {
         Device weather = new Device(true);
-        weather.response = call("weather_query", "day", "today");
-        weather.finalResponse = new ChatResponse("测试市今天晴，最高8℃，最低1℃。",
+        weather.response = new ChatResponse("测试市今天晴，最高8℃，最低1℃。",
                 Collections.emptyList(), "stop");
         assertEquals("测试市今天晴，最高8℃，最低1℃。", weather.run("今天天气"));
         assertEquals(1, weather.weatherCalls);
+        assertEquals(1, weather.requests);
         assertEquals(0, weather.sent.size());
+        assertEquals("assistant", weather.lastMessages.get(1).get("role"));
         assertEquals("tool", weather.task.transcript.get(2).get("role"));
         assertEquals("测试市今天晴，最高8℃，最低1℃。",
                 weather.task.transcript.get(2).get("content"));
+        assertTrue(toolNames(weather.lastTools).contains("weather_query"));
+        assertTrue(toolNames(weather.lastTools).contains("news_query"));
 
         Device news = new Device(true);
-        news.response = call("news_query", "category", "latest");
-        news.finalResponse = new ChatResponse("第一条是测试新闻。",
+        news.response = new ChatResponse("第一条是测试新闻。",
                 Collections.emptyList(), "stop");
         assertEquals("第一条是测试新闻。", news.run("最近新闻"));
         assertEquals(1, news.newsCalls);
+        assertEquals(1, news.requests);
         assertEquals(0, news.sent.size());
+        assertEquals("tool", news.lastMessages.get(2).get("role"));
         assertTrue(news.task.transcript.get(2).get("content").toString()
                 .contains("测试新闻"));
     }
@@ -114,34 +126,59 @@ public class TaskRunnerTest {
     @Test public void directInformationFailureFallsBackToSharjeckOnce() {
         Device weather = new Device(true);
         weather.weatherError = new IOException("weather unavailable");
-        weather.response = call("weather_query");
         assertEquals("", weather.run("今天天气"));
         assertEquals(Collections.singletonList("今天天气"), weather.sent);
-        assertEquals(1, weather.requests);
+        assertEquals(0, weather.requests);
         assertEquals("直接查询失败，已把用户原话交给夏杰处理。",
                 weather.task.transcript.get(2).get("content"));
 
         Device news = new Device(true);
         news.newsError = new IOException("news unavailable");
-        news.response = call("news_query");
         assertEquals("", news.run("最近新闻"));
         assertEquals(Collections.singletonList("最近新闻"), news.sent);
-        assertEquals(1, news.requests);
+        assertEquals(0, news.requests);
     }
 
-    @Test public void directInformationIsSpokenWhenTheFollowUpModelCallFails() {
+    @Test public void prefetchedInformationIsSpokenWhenTheModelCallFails() {
         Device weather = new Device(true);
-        weather.response = call("weather_query");
         assertEquals("测试市今天晴，最高8℃，最低1℃。", weather.run("今天天气"));
-        assertEquals(2, weather.requests);
+        assertEquals(1, weather.requests);
         assertEquals(0, weather.sent.size());
 
         Device news = new Device(true);
-        news.response = call("news_query");
         String reply = news.run("最近新闻");
         assertTrue(reply.contains("测试新闻"));
         assertFalse(reply.contains("https://"));
+        assertEquals(1, news.requests);
         assertEquals(0, news.sent.size());
+    }
+
+    @Test public void implicitInformationStillUsesTheModelToolLoop() {
+        Device weather = new Device(true);
+        weather.response = call("weather_query", "day", "today");
+        weather.finalResponse = new ChatResponse("今天有雨，出门带伞。",
+                Collections.emptyList(), "stop");
+        assertEquals("今天有雨，出门带伞。", weather.run("出门要不要带伞"));
+        assertEquals(1, weather.weatherCalls);
+        assertEquals(2, weather.requests);
+        assertTrue(toolNames(weather.lastTools).contains("weather_query"));
+
+        Device news = new Device(true);
+        news.response = call("news_query", "category", "latest");
+        news.finalResponse = new ChatResponse("今天有这些新鲜事。",
+                Collections.emptyList(), "stop");
+        assertEquals("今天有这些新鲜事。", news.run("今天有什么新鲜事"));
+        assertEquals(1, news.newsCalls);
+        assertEquals(2, news.requests);
+        assertTrue(toolNames(news.lastTools).contains("news_query"));
+    }
+
+    private static List<String> toolNames(List<ToolSpec> tools) {
+        List<String> names = new ArrayList<>();
+        for (ToolSpec tool : tools) {
+            names.add(tool.getName());
+        }
+        return names;
     }
 
     @Test public void noNativeReplayOnFailedReviewOrUnsolicitedSecondTool() {

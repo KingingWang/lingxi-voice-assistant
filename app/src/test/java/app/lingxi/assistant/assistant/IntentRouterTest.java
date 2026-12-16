@@ -140,4 +140,32 @@ public final class IntentRouterTest {
         assertFalse(IntentRouter.isInformationQuestion("帮我点一下屏幕"));
         assertTrue(IntentRouter.isQuestion("今天几点了"));
     }
+
+    @Test public void prefetchesOnlyObviousCurrentLocationWeather() {
+        assertEquals("today", IntentRouter.informationRequest("今天天气怎么样").argument);
+        assertEquals("tomorrow", IntentRouter.informationRequest("帮我查一下明天天气").argument);
+        assertEquals("day_after_tomorrow",
+                IntentRouter.informationRequest("后天天气如何").argument);
+        assertEquals(IntentRouter.InformationRequest.Kind.WEATHER,
+                IntentRouter.informationRequest("我们这里天气怎么样").kind);
+        assertEquals(null, IntentRouter.informationRequest("北京天气怎么样"));
+        assertEquals(null, IntentRouter.informationRequest("成都明天天气"));
+        assertEquals(null, IntentRouter.informationRequest("今天空气质量怎么样"));
+        assertEquals(null, IntentRouter.informationRequest("不要查天气"));
+        assertEquals(null, IntentRouter.informationRequest("查天气然后打开日历"));
+    }
+
+    @Test public void prefetchesOnlyInformationNewsRequests() {
+        assertEquals("latest", IntentRouter.informationRequest("查新闻").argument);
+        assertEquals("latest", IntentRouter.informationRequest("最近新闻").argument);
+        assertEquals("important", IntentRouter.informationRequest("今天有什么头条").argument);
+        assertEquals("finance", IntentRouter.informationRequest("播报财经新闻").argument);
+        assertEquals("world", IntentRouter.informationRequest("最近国际新闻").argument);
+        assertEquals("society", IntentRouter.informationRequest("今天社会新闻").argument);
+        assertEquals(null, IntentRouter.informationRequest("打开新闻台"));
+        assertEquals(null, IntentRouter.informationRequest("播放新闻联播"));
+        assertEquals(null, IntentRouter.informationRequest("看新闻"));
+        assertEquals(null, IntentRouter.informationRequest("查科技新闻"));
+        assertEquals(null, IntentRouter.informationRequest("查天气和新闻"));
+    }
 }

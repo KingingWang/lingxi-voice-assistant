@@ -43,6 +43,49 @@ final class IntentRouter {
             "顺便", "下一步", "两个", "三个"
     };
 
+    private static final String[] WEATHER_LOCATION_NOISE = {
+            "请帮我", "帮我", "麻烦你", "麻烦", "请你", "请", "查一下", "查询一下", "查询",
+            "查查", "查", "看看", "看一下", "告诉我", "说一下", "报一下", "播报", "说说",
+            "今天", "明天", "后天", "现在", "目前", "我们这里", "咱们这里", "当前位置",
+            "这里", "本地", "当地", "外面", "一下", "的"
+    };
+
+    private static final String[] WEATHER_UNSUPPORTED_TERMS = {
+            "空气质量", "穿衣", "紫外线", "风向", "风力"
+    };
+
+    private static final String[] NEWS_MEDIA_TERMS = {
+            "新闻台", "新闻频道", "新闻联播", "频道", "换台", "直播", "回看", "播放",
+            "打开", "电视", "电视台", "中央台"
+    };
+
+    private static final String[] NEWS_UNSUPPORTED_TERMS = {
+            "科技", "体育", "娱乐", "军事", "国内", "本地", "地区"
+    };
+
+    private static final String[] NEWS_REQUEST_TERMS = {
+            "查", "最近", "最新", "今日", "今天", "播报", "念", "读", "告诉我", "有什么",
+            "有哪些", "头条", "重要", "社会", "财经", "国际", "世界", "怎么", "如何",
+            "吗", "呢"
+    };
+
+    /** One explicit, locally detectable information request that can be prefetched. */
+    static final class InformationRequest {
+        enum Kind { WEATHER, NEWS }
+
+        final Kind kind;
+        final String argument;
+
+        InformationRequest(Kind kind, String argument) {
+            this.kind = kind;
+            this.argument = argument;
+        }
+
+        String label() {
+            return kind == Kind.WEATHER ? "天气" : "新闻";
+        }
+    }
+
     /**
      * Positive native allow list for the raw Sharjeck fallback and the model's
      * sharjeck_execute gate. Anything not matching a known native category stays with
@@ -76,6 +119,37 @@ final class IntentRouter {
     /** True for information-seeking questions; excludes polite request forms. */
     static boolean isInformationQuestion(String text) {
         return containsAny(CommandSafety.normalize(text), INFORMATION_QUESTION_TERMS);
+    }
+
+    /**
+     * Conservative prefilter for obvious weather/news requests. A miss is intentional: the
+     * model keeps both tools and may still decide that an implicit request needs them.
+     */
+    static InformationRequest informationRequest(String text) {
+        String value = CommandSafety.normalize(text);
+        if (value.isEmpty() || isCancel(value) || containsAny(value, NEGATION_TERMS)
+                || containsAny(value, COMPOUND_TERMS) || wantsMemory(value)
+                || needsInitialVisual(value) || ContentRouting.isOperaRequest(value)) {
+            return null;
+        }
+        boolean weather = value.contains("天气");
+        boolean news = value.contains("新闻") || value.contains("头条");
+        if (weather == news) {
+            return null;
+        }
+        if (weather) {
+            if (containsAny(value, WEATHER_UNSUPPORTED_TERMS)
+                    || hasExplicitWeatherLocation(value)) {
+                return null;
+            }
+            return new InformationRequest(InformationRequest.Kind.WEATHER, weatherDay(value));
+        }
+        if (containsAny(value, NEWS_MEDIA_TERMS)
+                || containsAny(value, NEWS_UNSUPPORTED_TERMS)
+                || !containsAny(value, NEWS_REQUEST_TERMS)) {
+            return null;
+        }
+        return new InformationRequest(InformationRequest.Kind.NEWS, newsCategory(value));
     }
 
     /** True for standalone stop/cancel phrases such as "算了" or "请取消". */
@@ -226,6 +300,32 @@ final class IntentRouter {
         if (value.matches(".*(不要|别|不用|不能|不许)(再)?(记住|保存|记下来|记).*")) return false;
         return value.matches(".*(记住|记一下|记下来|别忘了|以后都|以后要|以后请|"
                 + "我习惯|我平时|我喜欢|我爱|我常看|我常听|我的偏好).*");
+    }
+
+    private static boolean hasExplicitWeatherLocation(String value) {
+        int weather = value.indexOf("天气");
+        if (weather < 0) {
+            return false;
+        }
+        String prefix = value.substring(0, weather);
+        for (String term : WEATHER_LOCATION_NOISE) {
+            prefix = prefix.replace(term, "");
+        }
+        return !prefix.isEmpty();
+    }
+
+    private static String weatherDay(String value) {
+        if (value.contains("后天")) return "day_after_tomorrow";
+        if (value.contains("明天")) return "tomorrow";
+        return "today";
+    }
+
+    private static String newsCategory(String value) {
+        if (value.contains("财经")) return "finance";
+        if (value.contains("国际") || value.contains("世界")) return "world";
+        if (value.contains("社会")) return "society";
+        if (value.contains("重要") || value.contains("头条")) return "important";
+        return "latest";
     }
 
     private static boolean matchesFavorite(String core, String alias) {

@@ -73,7 +73,31 @@ final class TaskRunner {
     }
 
     private String modelLoop() throws IOException {
+        IntentRouter.InformationRequest information = IntentRouter.informationRequest(user);
+        ToolCall prefetched = null;
+        String prefetchedResult = "";
+        if (information != null) {
+            prefetched = informationCall(information);
+            try {
+                prefetchedResult = prefetch(information);
+            } catch (IOException error) {
+                task.check();
+                String fallback = informationFallback(information.label());
+                if (fallback == null) {
+                    task.transcript.add(Messages.assistant(response(prefetched)));
+                    task.transcript.add(Messages.tool(prefetched, nativeToolResult()));
+                    return "";
+                }
+                return fallback;
+            }
+        }
         List<Map<String, Object>> messages = port.initial(user);
+        if (prefetched != null) {
+            messages.add(Messages.assistant(response(prefetched)));
+            messages.add(Messages.tool(prefetched, prefetchedResult));
+            task.transcript.add(Messages.assistant(response(prefetched)));
+            task.transcript.add(Messages.tool(prefetched, historyResult(prefetchedResult)));
+        }
         Map<String, McpTool> remote = visualAllowed || IntentRouter.wantsMemory(user)
                 ? Collections.emptyMap() : port.discover(user);
         for (int turn = 0; turn < 8; turn++) {
@@ -102,6 +126,27 @@ final class TaskRunner {
             messages.add(Messages.tool(call, result));
         }
         return incomplete();
+    }
+
+    private ToolCall informationCall(IntentRouter.InformationRequest information) {
+        boolean weather = information.kind == IntentRouter.InformationRequest.Kind.WEATHER;
+        return new ToolCall(weather ? "prefetch-weather" : "prefetch-news",
+                weather ? "weather_query" : "news_query",
+                weather ? Json.obj("day", information.argument)
+                        : Json.obj("category", information.argument));
+    }
+
+    private ChatResponse response(ToolCall call) {
+        return new ChatResponse("", Collections.singletonList(call), "tool_calls");
+    }
+
+    private String prefetch(IntentRouter.InformationRequest information) throws IOException {
+        task.check();
+        String result = information.kind == IntentRouter.InformationRequest.Kind.WEATHER
+                ? port.weather(information.argument) : port.news(information.argument);
+        task.effect = Effect.INFO;
+        task.informationSpeech = ExecutionPolicy.speech(result);
+        return result;
     }
 
     private List<ToolSpec> tools(Map<String, McpTool> remote) {
