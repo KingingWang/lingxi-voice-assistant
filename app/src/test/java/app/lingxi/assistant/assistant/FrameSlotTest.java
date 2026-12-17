@@ -9,12 +9,26 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import app.lingxi.assistant.llm.CancelToken;
+import app.lingxi.assistant.screen.FrameCaptureException;
 
 import static org.junit.Assert.*;
 
 public class FrameSlotTest {
+    @Test public void requestedCaptureUsesTheSameDeadlineAsTheOuterTake() {
+        AtomicLong receivedBudget = new AtomicLong();
+        FrameSlot<String> slot = new FrameSlot<>(Runnable::run, () -> true,
+                budget -> {
+                    receivedBudget.set(budget);
+                    return "frame";
+                }, () -> true, () -> { });
+
+        assertEquals("frame", slot.take(2_345L));
+        assertEquals(2_345L, receivedBudget.get());
+    }
+
     @Test public void asrPreviewIsSingleUseAndAlwaysClearedBeforeAnotherCapture() {
         List<String> events = new ArrayList<>();
         FrameSlot<String> slot = new FrameSlot<>(Runnable::run, () -> true,
@@ -111,10 +125,14 @@ public class FrameSlotTest {
         FrameSlot<Integer> slot = new FrameSlot<>(queue::add, () -> true,
                 captures::incrementAndGet, () -> true, () -> { });
         slot.start();
-        assertThrows(IllegalStateException.class, () -> slot.take(0));
+        FrameCaptureException timeout = assertThrows(FrameCaptureException.class,
+                () -> slot.take(0));
+        assertEquals(FrameCaptureException.Reason.CAPTURE_TIMEOUT, timeout.getReason());
         slot.start();
-        queue.get(0).run();
-        queue.get(1).run();
+        // take(0) may have started and then cancelled its own zero-budget fallback in
+        // addition to the speculative preview. Drain every queued generation; only the
+        // newest live ticket may publish a frame.
+        for (Runnable queued : new ArrayList<>(queue)) queued.run();
         assertEquals(1, slot.take(100).intValue());
         assertEquals(1, captures.get());
     }

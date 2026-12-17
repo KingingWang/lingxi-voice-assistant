@@ -85,7 +85,6 @@ public final class GoalExecutorTest {
                     "api_base_url", "https://example.org", "api_key", "test",
                     "screen_all_requests", true)), () -> now, LoopMode.VIDEO);
             task.budget = new TaskBudget(0);
-            task.budget.extendForVideo();
         }
 
         GoalExecutor.Result run() {
@@ -95,11 +94,10 @@ public final class GoalExecutorTest {
 
         @Override public boolean send(String command) { return false; }
         @Override public boolean remember(String preference) { return false; }
-        @Override public void extend() { task.budget.extendForVideo(); }
         @Override public List<Map<String, Object>> initial(String user) {
             return Collections.emptyList();
         }
-        @Override public Map<String, McpTool> discover(String user) {
+        @Override public Map<String, McpTool> discover() {
             return Collections.emptyMap();
         }
         @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
@@ -266,7 +264,7 @@ public final class GoalExecutorTest {
         assertEquals(0, device.actions);
     }
 
-    @Test public void cancellationAndInsufficientBudgetStopBeforeAnotherProbe() {
+    @Test public void cancellationAndDeadlineStopBeforeAnotherProbe() {
         Device cancelled = new Device(loading());
         cancelled.cancelOnWait = true;
         assertThrows(CancelToken.CancelledException.class, cancelled::run);
@@ -274,10 +272,10 @@ public final class GoalExecutorTest {
         assertEquals(0, cancelled.actions);
 
         Device expired = new Device(loading());
-        expired.now = 34_000L;
-        GoalExecutor.Result result = expired.run();
-        assertEquals(GoalExecutor.Result.Kind.REVIEW, result.kind);
+        expired.now = 60_000L; // unified 60 s execution window has elapsed
+        assertThrows(TaskSession.Expired.class, expired::run);
         assertEquals(0, expired.probeCount);
+        assertEquals(0, expired.actions);
         assertEquals(0, expired.waits);
     }
 

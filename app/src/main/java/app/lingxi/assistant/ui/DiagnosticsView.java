@@ -71,7 +71,7 @@ public final class DiagnosticsView extends ScrollView {
                 model ? "已填写地址和密钥；请在家人设置中“验证连接”确认服务可用"
                         : "未配置时仅支持部分原生指令。");
         addRow("看图授权", settings.isScreenEnabled() ? "已允许" : "已关闭", TvUi.COLOR_MUTED,
-                "开启后唤醒时会预采集，每次助手模型请求都尝试发送当前画面和可点击节点。");
+                "开启后唤醒时会预采集；除明确的纯天气、纯新闻短问答外，每次助手模型请求都尝试发送当前画面和可点击节点。");
         FeedbackRuntime.Diagnostic feedback = FeedbackRuntime.diagnostic();
         if (feedback == FeedbackRuntime.Diagnostic.DISABLED
                 && settings.getFeedbackSettings().showsAnything()) {
@@ -119,7 +119,7 @@ public final class DiagnosticsView extends ScrollView {
                 accessibility ? "屏幕操作前会先做安全确认" : "未开启时已停用屏幕点击，请在家人设置中开启");
         String mcp = mcpStatus();
         addRow("MCP 扩展（可选）", mcp, TvUi.COLOR_MUTED,
-                "只有显式允许的工具才会被调用");
+                "每个助手任务固定声明显式允许的工具；实际调用仍须当前原话明确授权");
     }
 
     private String mcpStatus() {

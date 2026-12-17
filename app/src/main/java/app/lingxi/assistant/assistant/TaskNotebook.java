@@ -27,8 +27,12 @@ final class TaskNotebook {
     private static final int MAX_CHANGES = 4;
 
     private final long generation;
-    private final List<String> submittedKeys = new ArrayList<>();
+    /** Exact task-local safety registry: rolling diagnostics may never authorize a replay. */
+    private final java.util.Set<String> submittedKeys = new java.util.LinkedHashSet<>();
+    /** Bounded diagnostic window; it is not consulted for repeat authorization. */
+    private final List<String> recentSubmittedKeys = new ArrayList<>();
     private final List<Integer> settledSteps = new ArrayList<>();
+    private final java.util.Set<Integer> settledStepIds = new java.util.HashSet<>();
     private final Deque<String> stablePages = new ArrayDeque<>(MAX_PAGES);
     private final List<String> milestones = new ArrayList<>();
     private final List<ChangeKind> recentChanges = new ArrayList<>();
@@ -75,7 +79,8 @@ final class TaskNotebook {
         if (beforeAction(pageKey, targetKey, actionType) != Gate.ALLOW) return false;
         String key = actionKey(pageKey, targetKey, actionType);
         submittedKeys.add(key);
-        if (submittedKeys.size() > MAX_STEPS) submittedKeys.remove(0);
+        recentSubmittedKeys.add(key);
+        if (recentSubmittedKeys.size() > MAX_STEPS) recentSubmittedKeys.remove(0);
         recordPage(nextPageKey);
         return true;
     }
@@ -221,7 +226,7 @@ final class TaskNotebook {
 
     /** HTTP retries, repeated frame reads and late callbacks settle a step at most once. */
     boolean settleStep(int stepId) {
-        if (stepId <= 0 || settledSteps.contains(stepId)) return false;
+        if (stepId <= 0 || !settledStepIds.add(stepId)) return false;
         settledSteps.add(stepId);
         if (settledSteps.size() > MAX_STEPS) settledSteps.remove(0);
         return true;
@@ -237,7 +242,9 @@ final class TaskNotebook {
 
     void clear() {
         submittedKeys.clear();
+        recentSubmittedKeys.clear();
         settledSteps.clear();
+        settledStepIds.clear();
         stablePages.clear();
         milestones.clear();
         recentChanges.clear();

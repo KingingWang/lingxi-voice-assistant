@@ -45,7 +45,7 @@ public final class TaskNotebookTest {
         assertFalse(notebook.hasConsecutiveNoProgress());
     }
 
-    @Test public void oneStepSettlesAtMostOnceAndRecordsStayBounded() {
+    @Test public void oneStepSettlesAtMostOnceAndDedupSurvivesLongTasks() {
         TaskNotebook notebook = new TaskNotebook(1L);
         int step = notebook.nextStepId();
         assertTrue(notebook.settleStep(step));
@@ -54,8 +54,12 @@ public final class TaskNotebookTest {
             String target = "target-" + i;
             assertTrue(notebook.recordAction("page-" + i, target, "TAP_RESULT", "next-" + i));
         }
-        assertFalse(notebook.hasSubmitted(TaskNotebook.actionKey("page-0", "target-0", "TAP_RESULT")));
+        // Diagnostic windows may be bounded, but task-lifetime duplicate-side-effect keys
+        // must never roll off merely because an old action has left the recent window.
+        assertTrue(notebook.hasSubmitted(TaskNotebook.actionKey("page-0", "target-0", "TAP_RESULT")));
         assertTrue(notebook.hasSubmitted(TaskNotebook.actionKey("page-19", "target-19", "TAP_RESULT")));
+        assertEquals(TaskNotebook.Gate.REVIEW_ONLY,
+                notebook.beforeAction("page-0", "target-0", "TAP_RESULT"));
     }
 
     @Test public void blankPageOrTargetNeverAuthorizesAnAction() {

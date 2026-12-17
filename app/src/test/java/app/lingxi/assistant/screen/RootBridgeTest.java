@@ -3,6 +3,7 @@ package app.lingxi.assistant.screen;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -353,8 +354,13 @@ public final class RootBridgeTest {
         try {
             bridge.runScreenshot(2_000L);
             fail("a failed daemon command must surface its status");
-        } catch (IllegalStateException expected) {
-            assertTrue(expected.getMessage().contains("rejected/failed: 64"));
+        } catch (FrameCaptureException expected) {
+            assertEquals(FrameCaptureException.Reason.BRIDGE_UNAVAILABLE, expected.getReason());
+            assertFalse(expected.isRetryable());
+            // The typed public layer keeps a stable reason; the daemon status stays on the
+            // cause for diagnostics without leaking into model-facing text.
+            assertNotNull(expected.getCause());
+            assertTrue(expected.getCause().getMessage().contains("rejected/failed: 64"));
         }
         daemon.join(2_000L);
         assertFalse("test daemon is still running", daemon.isAlive());

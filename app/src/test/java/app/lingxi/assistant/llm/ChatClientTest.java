@@ -222,7 +222,7 @@ public final class ChatClientTest {
     }
 
     @Test
-    public void malformedEventsAreSkippedWhenTheStreamCompletes() throws IOException {
+    public void malformedEventsRejectTheWholeStream() throws IOException {
         try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
             response.beginStream(200, "text/event-stream");
             response.writeChunk("data: {not valid json\n\n");
@@ -233,9 +233,13 @@ public final class ChatClientTest {
             response.finishChunked();
         })) {
             ChatClient client = new ChatClient(server.baseUrl(), "secret");
-            ChatResponse response = client.stream(Collections.emptyList(),
-                    Collections.emptyList(), "ds-v4f", null, 5_000L);
-            assertEquals("ok", response.getContent());
+            try {
+                client.stream(Collections.emptyList(), Collections.emptyList(),
+                        "ds-v4f", null, 5_000L);
+                fail("malformed SSE events must reject the response");
+            } catch (ChatClient.ProtocolException expected) {
+                assertTrue(expected.getMessage().contains("truncated or invalid"));
+            }
         }
     }
 

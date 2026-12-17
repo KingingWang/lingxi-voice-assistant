@@ -51,7 +51,8 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("例如“我想听周杰伦的晴天”"));
         assertTrue(prompt.contains("禁止把歌曲指令改成“播放歌手+歌名”或“我想看”"));
         assertTrue(prompt.contains("类型不明确才用“我想看片名”"));
-        assertTrue(prompt.contains("每次最多调用一个本轮提供的工具"));
+        assertTrue(prompt.contains("独立请求可在同一轮返回多个工具调用"));
+        assertTrue(prompt.contains("依赖上一次结果的步骤等结果回来再决定"));
         assertTrue(prompt.contains("不能把“播放”“搜索”“我想看电影/电视剧”"));
         assertTrue(prompt.contains("只有第一次仅打开影视首页"));
         assertTrue(prompt.contains("不得重复发起搜索"));
@@ -60,14 +61,15 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("不登录"));
         assertTrue(prompt.contains("禁止重复点击同一结果"));
         assertTrue(prompt.contains("即使没有说“全屏”"));
-        assertTrue(prompt.contains("必须立即用它执行已适配的“结果→详情→全屏”短流程"));
+        assertTrue(prompt.contains("仅当本轮数据明确标记 `video_action=navigate` 且不是只复核时"));
+        assertTrue(prompt.contains("`none/review` 不触发目标工具"));
         assertTrue(prompt.contains("即使当前正在全屏播放其他节目"));
         assertTrue(prompt.contains("搜索或详情加载中也一样"));
         assertTrue(prompt.contains("已适配的影视仓目标工具可以在片名和类型核实后激活唯一首集"));
         assertTrue(prompt.contains("不得把“后传、第六部、其他季或相似标题”当成目标"));
         assertTrue(prompt.contains("点击预览画面进入全屏"));
-        assertTrue(prompt.contains("最多 5 次屏幕动作"));
-        assertTrue(prompt.contains("影视或戏曲看图流程的任务最多 40 秒"));
+        assertTrue(prompt.contains("普通执行窗口为一分钟"));
+        assertTrue(prompt.contains("到点后程序只允许一次最多十秒的收尾请求"));
         assertTrue(prompt.contains("喜欢京剧"));
         assertTrue(prompt.contains("不自动调整媒体、夏杰播报或麦克风音量"));
         assertTrue(prompt.contains("当前这句话里明确要求调音量"));
@@ -133,7 +135,8 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("天气只查询当前定位"));
         assertTrue(prompt.contains("本地内环也已经根据新画面完成分类和视频两次点击"));
         assertTrue(prompt.contains("禁止把戏曲名、搜索、选集或播放指令发给夏杰"));
-        assertTrue(prompt.contains("本轮不会提供任何工具"));
+        assertTrue(prompt.contains("虽然工具声明保持完整，程序会拒绝本任务的所有新工具调用"));
+        assertFalse(prompt.contains("本轮不会提供任何工具"));
         assertTrue(prompt.contains("不得重复点击分类、视频或全屏"));
         assertTrue(prompt.contains("最新画面无法确认时如实说明"));
     }
@@ -152,9 +155,17 @@ public final class AssistantPromptTest {
     @Test public void promptIsBoundedForLowLatency() {
         String prompt = PromptTestFiles.systemPrompt();
         assertTrue("prompt too large: " + prompt.length(), prompt.length() < 20_000);
-        assertTrue(prompt.contains("每次唤醒只完成一个短任务"));
-        assertTrue(prompt.contains("最多 5 次屏幕动作"));
+        assertTrue(prompt.contains("每次唤醒只完成用户当前明确提出的目标"));
         assertTrue(prompt.contains("中文口语"));
+        // Retired contracts must not linger beside the new fixed-catalog rules.
+        assertFalse(prompt.contains("每次最多调用一个"));
+        assertFalse(prompt.contains("最多 5 次屏幕动作"));
+        assertFalse(prompt.contains("最多 40 秒"));
+        assertFalse(prompt.contains("最多 20 秒"));
+        assertFalse(prompt.contains("关闭后续操作工具"));
+        assertFalse(prompt.contains("本轮不会提供任何工具"));
+        assertFalse(prompt.contains("同一任务最多调用两次"));
+        assertFalse(prompt.contains("提供了导航就必须调用"));
     }
 
     @Test public void dynamicSectionsAreRenderedExactlyOnce() {

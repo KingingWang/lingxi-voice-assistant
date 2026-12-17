@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
+import app.lingxi.assistant.feedback.CaptureCoordinator;
 import app.lingxi.assistant.llm.CancelToken;
 
 /**
@@ -210,6 +211,7 @@ public final class ScreenController {
     private BooleanSupplier consumeAction;
     private BooleanSupplier authorized = () -> true;
     private Runnable sensitiveWindow = () -> { };
+    private long observationDeadlineMs = Long.MAX_VALUE;
     // Prefetch captures run on the controller's capture executor while the task worker reads
     // and releases frames, so all frame state is published through volatile fields.
     private volatile NodeIndex lastObservedNodes;
@@ -276,11 +278,6 @@ public final class ScreenController {
         shell.close();
     }
 
-    public void extendForVideo() {
-        ScreenBudget current = budget;
-        if (current != null) current.extendForVideo();
-    }
-
     /** Native search marks the event position before its external command is dispatched. */
     public void markExternalAction() {
         lastActionSequence = window.changeSequence();
@@ -319,6 +316,22 @@ public final class ScreenController {
      * {@link #canReuseObservation()}; this method always returns a fresh capture.
      */
     public Observation observe() {
+        return observe(Long.MAX_VALUE);
+    }
+
+    /** Bounds the complete capture, not only the future waiting for its result. */
+    public Observation observe(long timeoutMs) {
+        long previousDeadline = observationDeadlineMs;
+        observationDeadlineMs = timeoutMs == Long.MAX_VALUE ? Long.MAX_VALUE
+                : clock.now() + Math.max(0L, timeoutMs);
+        try {
+            return observeWithBudget();
+        } finally {
+            observationDeadlineMs = previousDeadline;
+        }
+    }
+
+    private Observation observeWithBudget() {
         discardFrameCache();
         if (token != null) {
             token.check();
@@ -327,7 +340,7 @@ public final class ScreenController {
         String stage = "isolation";
         CaptureLease isolation;
         try {
-            isolation = acquireIsolation();
+            isolation = acquireObservationIsolation();
         } catch (RuntimeException stopped) {
             reportObservationStopped(stage, stopped, observationStarted);
             throw stopped;
@@ -347,17 +360,19 @@ public final class ScreenController {
             NodeIndex nodes = window.nodes(displayWidth, displayHeight);
             if (nodes == null) {
                 stage = "nodes_empty";
-                throw new IllegalStateException("节点读取不可用，已停止截图");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
+                        "节点读取不可用，已停止截图");
             }
             stage = "nodes_safety";
             assertIndexSafe(nodes);
             if (!isSameWindow(capturedPackage, capturedWindow)) {
-                throw new IllegalStateException("窗口已切换，取消采集");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
+                        "窗口已切换，取消采集");
             }
             long sequence = window.changeSequence();
             long started = clock.now();
             stage = "permission";
-            checkPermission();
+            checkObservationPermission();
             stage = "capture";
             String image = encodeForModel(shell.runScreenshot(screenshotTimeoutMs()));
             if (token != null) {
@@ -368,7 +383,8 @@ public final class ScreenController {
             stage = "binding";
             if (!isSameWindow(capturedPackage, capturedWindow)) {
                 discardFrameCache();
-                throw new IllegalStateException("截图期间窗口已切换，本次画面已丢弃，不会发送");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
+                        "截图期间窗口已切换，本次画面已丢弃，不会发送");
             }
             Observation observation = new Observation(nodes, displayWidth, displayHeight, image,
                     true, capturedPackage, capturedWindow, nodes.isCoverageComplete());
@@ -407,15 +423,17 @@ public final class ScreenController {
      * same remaining-task budget and never marks this package as safe for capture or actions.
      */
     private void awaitSharjeckRecognizerRelease() {
-        long deadline = clock.now() + ASR_OVERLAY_WAIT_MAX_MS;
+        long deadline = boundedObservationDeadline(ASR_OVERLAY_WAIT_MAX_MS);
         while (SHARJECK_PACKAGE.equals(window.packageName())) {
             checkPermission();
             if (token != null) token.check();
             if (clock.now() >= deadline || remainingMs != null && remainingMs.getAsLong() <= 0) {
-                throw new IllegalStateException("语音识别窗口尚未退出，本次不采集画面");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.RECOGNIZER_ACTIVE,
+                        "语音识别窗口尚未退出，本次不采集画面");
             }
             try {
-                sleeper.sleep(ASR_OVERLAY_WAIT_POLL_MS);
+                sleeper.sleep(Math.min(ASR_OVERLAY_WAIT_POLL_MS,
+                        Math.max(1L, deadline - clock.now())));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new CancelToken.CancelledException();
@@ -428,23 +446,29 @@ public final class ScreenController {
     private String awaitReadablePackage() {
         String packageName = window.packageName();
         if (packageName == null) {
-            throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+            throw FrameCaptureException.of(
+                    FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
+                    "无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
         }
-        long deadline = clock.now() + WINDOW_READY_WAIT_MAX_MS;
+        long deadline = boundedObservationDeadline(WINDOW_READY_WAIT_MAX_MS);
         while (packageName.trim().isEmpty()) {
             checkPermission();
             if (clock.now() >= deadline) {
-                throw new IllegalStateException("当前窗口尚未就绪，已暂停本次截图");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_NOT_READY,
+                        "当前窗口尚未就绪，已暂停本次截图");
             }
             try {
-                sleeper.sleep(WINDOW_READY_WAIT_POLL_MS);
+                sleeper.sleep(Math.min(WINDOW_READY_WAIT_POLL_MS,
+                        Math.max(1L, deadline - clock.now())));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new CancelToken.CancelledException();
             }
             packageName = window.packageName();
             if (packageName == null) {
-                throw new IllegalStateException("无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+                throw FrameCaptureException.of(
+                        FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
+                        "无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
             }
         }
         return packageName;
@@ -517,23 +541,30 @@ public final class ScreenController {
      */
     public ScreenFacts probeFacts() {
         if (token != null) token.check();
-        CaptureLease isolation = acquireIsolation();
+        CaptureLease isolation = acquireObservationIsolation();
         try {
             String packageName = window.packageName();
             if (packageName == null) {
-                throw new IllegalStateException("无障碍未开启，已停止本地页面探测");
+                throw FrameCaptureException.of(
+                        FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
+                        "无障碍未开启，已停止本地页面探测");
             }
             if (packageName.trim().isEmpty()) {
-                throw new IllegalStateException("当前窗口尚未就绪，已暂停本地页面探测");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_NOT_READY,
+                        "当前窗口尚未就绪，已暂停本地页面探测");
             }
             int windowId = window.windowId();
             ScreenSafety.checkPackageName(packageName);
             NodeIndex nodes = window.nodes(displayWidth, displayHeight);
-            if (nodes == null) throw new IllegalStateException("节点读取不可用，已停止本地页面探测");
+            if (nodes == null) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
+                        "节点读取不可用，已停止本地页面探测");
+            }
             assertIndexSafe(nodes);
-            checkPermission();
+            checkObservationPermission();
             if (!isSameWindow(packageName, windowId)) {
-                throw new IllegalStateException("本地探测期间窗口已切换");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
+                        "本地探测期间窗口已切换");
             }
             return ScreenFacts.from(nodes, packageName, windowId, displayWidth, displayHeight);
         } catch (ScreenSafety.ScreenSafetyException blocked) {
@@ -633,7 +664,7 @@ public final class ScreenController {
         try {
             assertObservationAllowedNow();
             if (!tryConsumeAction()) {
-                throw new IllegalStateException("本次任务屏幕操作预算已用完");
+                throw new IllegalStateException("本次任务执行时间已到");
             }
             lastActionSequence = window.changeSequence();
             String result = action.run();
@@ -718,7 +749,7 @@ public final class ScreenController {
         if (token != null) {
             token.check();
         }
-        CaptureLease isolation = acquireIsolation();
+        CaptureLease isolation = acquireObservationIsolation();
         try {
             assertObservationAllowedNow();
         } catch (ScreenSafety.ScreenSafetyException blocked) {
@@ -731,21 +762,80 @@ public final class ScreenController {
     }
 
     private void assertObservationAllowedNow() {
-        assertSafeWindow();
-        checkPermission();
+        String currentPackage = window.packageName();
+        if (currentPackage == null) {
+            throw FrameCaptureException.of(
+                    FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
+                    "无障碍未开启，已停止上传画面");
+        }
+        if (currentPackage.trim().isEmpty()) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_NOT_READY,
+                    "当前窗口尚未就绪，已停止上传画面");
+        }
+        ScreenSafety.checkPackageName(currentPackage);
+        NodeIndex index = window.nodes(displayWidth, displayHeight);
+        if (index == null) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
+                    "节点读取不可用，已停止上传画面");
+        }
+        assertIndexSafe(index);
+        checkObservationPermission();
         Observation frame = lastObservation;
         if (frame == null || !isSameWindow(frame.getPackageName(), frame.getWindowId())) {
             discardFrameCache();
-            throw new IllegalStateException("窗口已切换，最近一次画面绑定失效，已丢弃且不会上传");
+            throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
+                    "窗口已切换，最近一次画面绑定失效，已丢弃且不会上传");
+        }
+    }
+
+    private CaptureLease acquireObservationIsolation() {
+        long remaining = remainingObservationMs();
+        if (remaining <= 0L) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                    "screen deadline reached");
+        }
+        try {
+            return acquireIsolation();
+        } catch (CancelToken.CancelledException | SecurityException stopped) {
+            throw stopped;
+        } catch (CaptureCoordinator.IsolationException isolationFailed) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.ISOLATION_FAILED,
+                    "feedback isolation was not confirmed", isolationFailed);
+        } catch (FrameCaptureException failure) {
+            throw failure;
+        }
+    }
+
+    private void checkObservationPermission() {
+        if (token != null) token.check();
+        if (!authorized.getAsBoolean()) throw new SecurityException("screen permission revoked");
+        if (remainingObservationMs() <= 0L) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                    "screen deadline reached");
         }
     }
 
     private CaptureLease acquireIsolation() {
         CaptureGate gate = captureGate != null ? captureGate : globalCaptureGate;
-        long timeout = remainingMs == null ? CAPTURE_ISOLATION_TIMEOUT_MS
-                : Math.min(CAPTURE_ISOLATION_TIMEOUT_MS, remainingMs.getAsLong());
-        if (timeout <= 0) throw new IllegalStateException("screen deadline reached");
-        CaptureLease lease = gate == null ? NO_ISOLATION : gate.acquire(timeout);
+        long timeout = Math.min(CAPTURE_ISOLATION_TIMEOUT_MS, remainingObservationMs());
+        if (timeout <= 0) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                    "screen deadline reached");
+        }
+        CaptureLease lease;
+        try {
+            lease = gate == null ? NO_ISOLATION : gate.acquire(timeout);
+        } catch (CancelToken.CancelledException | SecurityException stopped) {
+            throw stopped;
+        } catch (CaptureCoordinator.IsolationException isolationFailed) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.ISOLATION_FAILED,
+                    "feedback isolation was not confirmed", isolationFailed);
+        } catch (RuntimeException isolationFailed) {
+            // A host that cannot prove its window is hidden is a hard isolation failure,
+            // never a transient screenshot race that may be retried.
+            throw FrameCaptureException.of(FrameCaptureException.Reason.ISOLATION_FAILED,
+                    "feedback isolation was not confirmed", isolationFailed);
+        }
         try {
             // Revocation/new wake can race the UI acknowledgement. Don't even read the
             // window if that happened, and don't leak the suppression lease on failure.
@@ -760,9 +850,24 @@ public final class ScreenController {
     private void checkPermission() {
         if (token != null) token.check();
         if (!authorized.getAsBoolean()) throw new SecurityException("screen permission revoked");
-        if (remainingMs != null && remainingMs.getAsLong() <= 0) {
-            throw new IllegalStateException("screen deadline reached");
+        if (remainingObservationMs() <= 0L) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                    "screen deadline reached");
         }
+    }
+
+    private long boundedObservationDeadline(long maximumWaitMs) {
+        long bounded = Math.min(maximumWaitMs, remainingObservationMs());
+        return bounded == Long.MAX_VALUE ? Long.MAX_VALUE : clock.now() + bounded;
+    }
+
+    private long remainingObservationMs() {
+        long remaining = observationDeadlineMs == Long.MAX_VALUE ? Long.MAX_VALUE
+                : Math.max(0L, observationDeadlineMs - clock.now());
+        if (remainingMs != null) {
+            remaining = Math.min(remaining, Math.max(0L, remainingMs.getAsLong()));
+        }
+        return remaining;
     }
 
     /** Fail closed when nodes/package cannot be inspected; never blind-tap a system window. */
@@ -861,36 +966,46 @@ public final class ScreenController {
 
     /** Caps the streaming capture so a normal loop always keeps model time in reserve. */
     private long screenshotTimeoutMs() {
-        LongSupplier remaining = remainingMs;
         long limit = SCREENSHOT_TIMEOUT_MS;
-        if (remaining != null) {
-            limit = Math.min(limit, remaining.getAsLong() - MODEL_RESERVE_MS);
+        if (observationDeadlineMs != Long.MAX_VALUE) {
+            limit = Math.min(limit, remainingObservationMs());
+        } else if (remainingMs != null) {
+            limit = Math.min(limit, remainingMs.getAsLong() - MODEL_RESERVE_MS);
         }
-        return Math.max(MIN_SCREENSHOT_TIMEOUT_MS, limit);
+        if (limit < MIN_SCREENSHOT_TIMEOUT_MS) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                    "insufficient time for a complete screenshot");
+        }
+        return limit;
     }
 
     private String encodeForModel(byte[] capture) {
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(capture, 0, capture.length, bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            throw new IllegalStateException("截图解码失败：不是有效图片");
-        }
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        // Sub-sample very large captures during decode so full-resolution pixels never all
-        // live in memory; the exact fit to SCREENSHOT_MAX_DIMENSION happens after decode.
-        int sampleSize = 1;
-        while (Math.max(bounds.outWidth, bounds.outHeight) / (sampleSize * 2)
-                >= SCREENSHOT_MAX_DIMENSION) {
-            sampleSize *= 2;
-        }
-        options.inSampleSize = sampleSize;
-        Bitmap bitmap = BitmapFactory.decodeByteArray(capture, 0, capture.length, options);
-        if (bitmap == null) {
-            throw new IllegalStateException("截图解码失败");
-        }
+        String stage = "decode";
+        Bitmap bitmap = null;
         Bitmap scaled = null;
         try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(capture, 0, capture.length, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.DECODE_FAILED,
+                        "截图解码失败：不是有效图片");
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            // Sub-sample very large captures during decode so full-resolution pixels never
+            // all live in memory; the exact fit happens after decode.
+            int sampleSize = 1;
+            while (Math.max(bounds.outWidth, bounds.outHeight) / (sampleSize * 2)
+                    >= SCREENSHOT_MAX_DIMENSION) {
+                sampleSize *= 2;
+            }
+            options.inSampleSize = sampleSize;
+            bitmap = BitmapFactory.decodeByteArray(capture, 0, capture.length, options);
+            if (bitmap == null) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.DECODE_FAILED,
+                        "截图解码失败");
+            }
+            stage = "encode";
             int targetWidth = bitmap.getWidth();
             int targetHeight = bitmap.getHeight();
             if (targetWidth > SCREENSHOT_MAX_DIMENSION || targetHeight > SCREENSHOT_MAX_DIMENSION) {
@@ -904,17 +1019,25 @@ public final class ScreenController {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             if (!scaled.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
                     || out.size() == 0) {
-                throw new IllegalStateException("截图编码失败");
+                throw FrameCaptureException.of(FrameCaptureException.Reason.ENCODE_FAILED,
+                        "截图编码失败");
             }
             return "data:image/jpeg;base64,"
                     + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        } catch (FrameCaptureException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw FrameCaptureException.of("encode".equals(stage)
+                            ? FrameCaptureException.Reason.ENCODE_FAILED
+                            : FrameCaptureException.Reason.DECODE_FAILED,
+                    "截图处理失败", failure);
         } finally {
             // Release every intermediate pixel buffer as early as possible: the frame only
             // lives in memory and the scaled copy owns a separate allocation.
             if (scaled != null && scaled != bitmap) {
                 scaled.recycle();
             }
-            bitmap.recycle();
+            if (bitmap != null) bitmap.recycle();
         }
     }
 

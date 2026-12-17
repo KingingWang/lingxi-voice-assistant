@@ -13,7 +13,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Minimal streaming OpenAI-compatible chat client.
@@ -25,8 +31,19 @@ import java.util.concurrent.TimeUnit;
 public final class ChatClient {
     private static final int MAX_HTTP_ATTEMPTS = 4;
     private static final long[] RETRY_BACKOFF_MS = {250L, 500L, 1_000L};
+    private static final ScheduledExecutorService DEADLINE_WATCHDOG =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "lingxi-http-deadline");
+                thread.setDaemon(true);
+                return thread;
+            });
     /** Hard cap on one streamed completion; a runaway stream must not exhaust memory. */
     private static final long MAX_STREAM_CHARS = 4_000_000L;
+
+    /** Content-free transport counter; it never receives URLs, headers, bodies or errors. */
+    public interface AttemptObserver {
+        void onAttempt(boolean finalRequest);
+    }
 
     /** A non-200 response with its attempt number for diagnostics. */
     public static final class HttpStatusException extends IOException {
@@ -82,6 +99,7 @@ public final class ChatClient {
 
     private final String apiKey;
     private final String baseUrlField;
+    private final AttemptObserver attemptObserver;
 
     /** A new body per HTTP attempt. The transport never adds a frame to conversation history. */
     public static final class Request {
@@ -102,8 +120,13 @@ public final class ChatClient {
     }
 
     public ChatClient(String baseUrl, String apiKey) {
+        this(baseUrl, apiKey, null);
+    }
+
+    public ChatClient(String baseUrl, String apiKey, AttemptObserver attemptObserver) {
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.baseUrlField = normalizeChatUrl(baseUrl);
+        this.attemptObserver = attemptObserver;
     }
 
     public ChatResponse stream(List<Map<String, Object>> messages,
@@ -129,16 +152,28 @@ public final class ChatClient {
 
     public ChatResponse stream(RequestSource source, String model, CancelToken token,
                                long timeoutMs) throws IOException {
+        return stream(source, model, token, timeoutMs, MAX_HTTP_ATTEMPTS);
+    }
+
+    /** The one permitted timeout-summary request has no HTTP retry. */
+    public ChatResponse streamFinal(RequestSource source, String model, CancelToken token,
+                                    long timeoutMs) throws IOException {
+        return stream(source, model, token, timeoutMs, 1);
+    }
+
+    private ChatResponse stream(RequestSource source, String model, CancelToken token,
+                                long timeoutMs, int maxAttempts) throws IOException {
         long deadlineNs = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
         for (int attempt = 1; ; attempt++) {
             long remainingMs = remainingMs(deadlineNs);
             if (remainingMs <= 0L) throw new IOException("model deadline reached");
             try {
+                if (attemptObserver != null) attemptObserver.onAttempt(maxAttempts == 1);
                 return streamOnce(source, model, token, deadlineNs, attempt);
             } catch (HttpStatusException error) {
                 if (token != null) token.check();
-                if (!error.isRetryable() || attempt >= MAX_HTTP_ATTEMPTS) throw error;
+                if (!error.isRetryable() || attempt >= maxAttempts) throw error;
                 long pauseMs = Math.min(RETRY_BACKOFF_MS[attempt - 1], remainingMs(deadlineNs));
                 if (pauseMs <= 0L) throw error;
                 pauseBeforeRetry(pauseMs, token);
@@ -151,10 +186,14 @@ public final class ChatClient {
         if (token != null) {
             token.check();
         }
+        ConnectionGuard guard = new ConnectionGuard();
+        long initialRemainingMs = remainingMs(deadlineNs);
+        if (initialRemainingMs <= 0L) throw new IOException("model deadline reached");
+        guard.arm(initialRemainingMs);
         HttpURLConnection connection = null;
         try {
             try {
-                connection = open(source, model, deadlineNs, token);
+                connection = open(source, model, deadlineNs, token, guard);
             } finally {
                 source.release();
             }
@@ -171,7 +210,7 @@ public final class ChatClient {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     connection.getInputStream(), StandardCharsets.UTF_8))) {
                 if (token != null) token.check();
-                return readStream(reader, token);
+                return readStream(reader, token, deadlineNs);
             }
         } catch (IOException | RuntimeException e) {
             // Depending on the Android/JDK HTTP implementation, aborting the socket may surface
@@ -179,8 +218,10 @@ public final class ChatClient {
             if (token != null && token.isCancelled()) {
                 throw new CancelToken.CancelledException();
             }
+            if (guard.isExpired()) throw new IOException("model deadline reached");
             throw e;
         } finally {
+            guard.close();
             if (token != null) {
                 token.clearAbort();
             }
@@ -231,7 +272,7 @@ public final class ChatClient {
     }
 
     private HttpURLConnection open(RequestSource source, String model, long deadlineNs,
-                                   CancelToken token) throws IOException {
+                                   CancelToken token, ConnectionGuard guard) throws IOException {
         Request prepared = source.prepare();
         if (token != null) token.check();
         byte[] payload = serialize(prepared, model);
@@ -239,6 +280,7 @@ public final class ChatClient {
         if (timeoutMs <= 0) throw new IOException("model deadline reached");
         URL url = new URL(normalizeChatUrl(baseUrl()));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        guard.attach(connection);
         // Never follow redirects automatically: a 3xx must not forward the Authorization
         // header or the request body to an attacker-chosen URL.
         connection.setInstanceFollowRedirects(false);
@@ -274,17 +316,49 @@ public final class ChatClient {
         }
     }
 
+    /** A socket read timeout is idle-only; this guard also stops continuous SSE output. */
+    private static final class ConnectionGuard {
+        private final AtomicReference<HttpURLConnection> connection = new AtomicReference<>();
+        private final AtomicBoolean expired = new AtomicBoolean();
+        private ScheduledFuture<?> future;
+
+        synchronized void arm(long timeoutMs) {
+            future = DEADLINE_WATCHDOG.schedule(this::expire,
+                    Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+        }
+
+        void attach(HttpURLConnection value) {
+            connection.set(value);
+            if (expired.get()) value.disconnect();
+        }
+
+        void expire() {
+            expired.set(true);
+            HttpURLConnection value = connection.get();
+            if (value != null) value.disconnect();
+        }
+
+        boolean isExpired() { return expired.get(); }
+
+        synchronized void close() {
+            if (future != null) future.cancel(false);
+        }
+    }
+
     private String baseUrl() {
         return baseUrlField;
     }
 
-    private static ChatResponse readStream(BufferedReader reader, CancelToken token)
+    private static ChatResponse readStream(BufferedReader reader, CancelToken token,
+                                           long deadlineNs)
             throws IOException {
         StringBuilder content = new StringBuilder();
-        Map<Integer, ToolAccumulator> tools = new LinkedHashMap<>();
+        Map<Integer, ToolAccumulator> tools = new TreeMap<>();
         String finishReason = "";
         boolean sawDone = false;
         boolean malformed = false;
+        boolean implicitIndex = false;
+        boolean explicitIndex = false;
         long totalChars = 0L;
         long promptTokens = -1L;
         long promptCacheHitTokens = -1L;
@@ -293,6 +367,11 @@ public final class ChatClient {
         while ((line = reader.readLine()) != null) {
             if (token != null) {
                 token.check();
+            }
+            // A continuously streaming response can keep the socket read timeout from
+            // firing. Enforce the absolute task deadline between SSE lines as well.
+            if (remainingMs(deadlineNs) <= 0L) {
+                throw new IOException("model deadline reached");
             }
             totalChars += line.length();
             if (totalChars > MAX_STREAM_CHARS) {
@@ -354,12 +433,29 @@ public final class ChatClient {
             }
             for (Object item : (List<?>) toolCallsValue) {
                 if (!(item instanceof Map)) {
+                    malformed = true;
                     continue;
                 }
                 Map<?, ?> toolDelta = (Map<?, ?>) item;
                 Object indexValue = toolDelta.get("index");
-                int index = indexValue instanceof Number
-                        ? ((Number) indexValue).intValue() : 0;
+                int index = 0;
+                if (indexValue == null) {
+                    implicitIndex = true;
+                    if (explicitIndex) malformed = true;
+                } else {
+                    explicitIndex = true;
+                    if (implicitIndex || !(indexValue instanceof Number)) {
+                        malformed = true;
+                        continue;
+                    }
+                    double numeric = ((Number) indexValue).doubleValue();
+                    if (!Double.isFinite(numeric) || numeric < 0
+                            || numeric != Math.rint(numeric) || numeric > Integer.MAX_VALUE) {
+                        malformed = true;
+                        continue;
+                    }
+                    index = ((Number) indexValue).intValue();
+                }
                 ToolAccumulator accumulator = tools.get(index);
                 if (accumulator == null) {
                     accumulator = new ToolAccumulator();
@@ -367,20 +463,38 @@ public final class ChatClient {
                 }
                 Object idValue = toolDelta.get("id");
                 if (idValue != null) {
-                    accumulator.id = String.valueOf(idValue);
+                    if (!(idValue instanceof String)) {
+                        malformed = true;
+                        continue;
+                    }
+                    String id = (String) idValue;
+                    if (!accumulator.id.isEmpty() && !accumulator.id.equals(id)) malformed = true;
+                    accumulator.id = id;
                 }
+                Object typeValue = toolDelta.get("type");
+                if (typeValue != null && !"function".equals(typeValue)) malformed = true;
                 Object functionValue = toolDelta.get("function");
                 if (!(functionValue instanceof Map)) {
+                    malformed = true;
                     continue;
                 }
                 Map<?, ?> function = (Map<?, ?>) functionValue;
                 Object nameValue = function.get("name");
                 if (nameValue != null) {
-                    accumulator.name = String.valueOf(nameValue);
+                    if (!(nameValue instanceof String)) {
+                        malformed = true;
+                        continue;
+                    }
+                    String name = (String) nameValue;
+                    if (!accumulator.name.isEmpty() && !accumulator.name.equals(name)) {
+                        malformed = true;
+                    }
+                    accumulator.name = name;
                 }
                 Object argumentsValue = function.get("arguments");
                 if (argumentsValue != null) {
-                    accumulator.arguments.append(argumentsValue);
+                    if (!(argumentsValue instanceof String)) malformed = true;
+                    else accumulator.arguments.append(argumentsValue);
                 }
             }
         }
@@ -389,8 +503,13 @@ public final class ChatClient {
                     "model stream ended without a completion signal; refusing partial result");
         }
         List<ToolCall> calls = new ArrayList<>();
-        for (ToolAccumulator accumulator : tools.values()) {
-            if (accumulator.name.isEmpty()) {
+        int expectedIndex = 0;
+        for (Map.Entry<Integer, ToolAccumulator> entry : tools.entrySet()) {
+            if (entry.getKey() != expectedIndex++ || implicitIndex && tools.size() > 1) {
+                throw new ProtocolException("model stream contained invalid tool-call indexes");
+            }
+            ToolAccumulator accumulator = entry.getValue();
+            if (accumulator.id.isEmpty() || accumulator.name.isEmpty()) {
                 throw new ProtocolException("model stream contained a tool call without a name");
             }
             Map<String, Object> parsed = new LinkedHashMap<>();
@@ -407,13 +526,14 @@ public final class ChatClient {
                     throw new ProtocolException(
                             "model stream contained invalid tool-call arguments");
                 }
-                for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-                    parsed.put(String.valueOf(entry.getKey()), entry.getValue());
+                for (Map.Entry<?, ?> argument : ((Map<?, ?>) value).entrySet()) {
+                    parsed.put(String.valueOf(argument.getKey()), argument.getValue());
                 }
             }
             calls.add(new ToolCall(accumulator.id, accumulator.name, parsed));
         }
-        if (!calls.isEmpty() && (malformed || !"tool_calls".equals(finishReason))) {
+        if (malformed || !calls.isEmpty() && !"tool_calls".equals(finishReason)
+                || calls.isEmpty() && "tool_calls".equals(finishReason)) {
             throw new ProtocolException(
                     "model stream was truncated or invalid while requesting tool calls");
         }

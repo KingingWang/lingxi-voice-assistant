@@ -17,6 +17,7 @@ import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.llm.ToolSpec;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.net.TinyHttpServer;
+import app.lingxi.assistant.screen.FrameCaptureException;
 import app.lingxi.assistant.screen.NodeIndex;
 import app.lingxi.assistant.screen.ScreenFacts;
 import app.lingxi.assistant.screen.ScreenSafety;
@@ -37,6 +38,8 @@ public class TaskRunnerTest {
         int weatherCalls, newsCalls;
         IOException weatherError, newsError;
         int failFrame, revokeFrame;
+        int failFrameCount = 1;
+        int transientFrameFailure;
         int blockedProbes;
         ChatResponse response, followUp;
         final List<ChatResponse> sequence = new ArrayList<>();
@@ -71,7 +74,6 @@ public class TaskRunnerTest {
             return send(command);
         }
         @Override public boolean remember(String text) { saves++; return true; }
-        @Override public void extend() { task.budget.extendForVideo(); }
         @Override public void awaitChange(long ms) { events.add("wait" + ms); now += ms; }
         @Override public List<Map<String, Object>> initial(String user) {
             List<Map<String, Object>> prefix = new ArrayList<>();
@@ -81,7 +83,7 @@ public class TaskRunnerTest {
             prefix.add(Messages.text("user", user));
             return prefix;
         }
-        @Override public Map<String, McpTool> discover(String user) {
+        @Override public Map<String, McpTool> discover() {
             discovery++;
             return Collections.emptyMap();
         }
@@ -97,11 +99,16 @@ public class TaskRunnerTest {
         }
         @Override public Map<String, Object> observe() {
             events.add("frame" + ++screens);
-            if (screens == failFrame) {
+            if (failFrame > 0 && screens >= failFrame && screens < failFrame + failFrameCount) {
                 // A real cold-start binding failure can itself take longer than the
                 // subsequent bounded retry window; it must not suppress the first retry.
                 now += 2_000L;
-                throw new IllegalStateException();
+                throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_NOT_READY,
+                        "synthetic window transition");
+            }
+            if (screens == transientFrameFailure) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.CAPTURE_TIMEOUT,
+                        "synthetic transient capture timeout");
             }
             return Json.obj("image", "frame-" + screens, "nodes", Collections.singletonList("node-" + screens),
                     "coverage", "complete", "action_hint", "hint-" + screens);
@@ -142,6 +149,7 @@ public class TaskRunnerTest {
         }
         @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
             requests++;
+            now += 1_000L;
             try {
                 ChatClient.Request request = source.beforeUpload(source.prepare());
                 lastMessages = request.messages;
@@ -190,9 +198,11 @@ public class TaskRunnerTest {
         assertEquals("tool", weather.lastMessages.get(5).get("role"));
         assertEquals("测试市今天晴，最高8℃，最低1℃。",
                 weather.lastMessages.get(5).get("content"));
-        assertSingleFrame(weather.bodies.get(0), weather.lastMessages.subList(0, 6), 1);
+        assertTextOnlyRequest(weather.bodies.get(0), weather.lastMessages.subList(0, 6));
+        assertEquals(0, weather.screens);
         assertTrue(weather.offered.get(0).contains("weather_query"));
         assertTrue(weather.offered.get(0).contains("news_query"));
+        assertTrue(weather.offered.get(0).contains("screen_tap"));
 
         Device news = new Device(true);
         news.response = new ChatResponse("第一条是测试新闻。",
@@ -204,7 +214,9 @@ public class TaskRunnerTest {
         assertEquals("tool", news.lastMessages.get(5).get("role"));
         assertTrue(news.lastMessages.get(5).get("content").toString()
                 .contains("测试新闻"));
-        assertSingleFrame(news.bodies.get(0), news.lastMessages.subList(0, 6), 1);
+        assertTextOnlyRequest(news.bodies.get(0), news.lastMessages.subList(0, 6));
+        assertEquals(0, news.screens);
+        assertTrue(news.offered.get(0).contains("screen_tap"));
     }
 
     @Test public void directInformationFailureFallsBackToSharjeckOnce() {
@@ -303,7 +315,9 @@ public class TaskRunnerTest {
         assertEquals(1, device.requests);
         assertTrue(device.events.contains("wait3000"));
         assertTrue(device.events.contains("wait1800"));
-        assertTrue(device.offered.get(0).isEmpty());
+        assertTrue(device.offered.get(0).contains("sharjeck_execute"));
+        assertTrue(device.offered.get(0).contains("screen_tap"));
+        assertTrue(device.offered.get(0).contains("memory_save"));
         assertTrue(device.bodies.get(0).contains("frame-3"));
     }
 
@@ -316,12 +330,15 @@ public class TaskRunnerTest {
                 "observe_after", true));
 
         String reply = device.run("我想听河南坠子");
-        assertTrue(reply, reply.contains("没能确认"));
+        assertTrue(reply, reply.contains("还没确认播放") || reply.contains("没能确认"));
         assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
         assertEquals(2, device.actions);
         assertEquals(1, device.requests);
-        assertTrue(device.offered.get(0).isEmpty());
-        assertFalse(device.task.completed);
+        assertTrue(device.offered.get(0).contains("sharjeck_execute"));
+        assertTrue(device.offered.get(0).contains("screen_tap"));
+        assertTrue(device.task.completed);
+        assertEquals(ConversationHistory.Source.ACTION_RECEIPT,
+                device.task.historySource());
     }
 
     @Test public void operaRetriesTransientColdStartCaptureFailure() {
@@ -427,8 +444,11 @@ public class TaskRunnerTest {
         String summary = device.task.historyReply(device.run("帮我点一下右上角"));
         assertTrue(summary.contains("结果未核实"));
         assertFalse(summary.contains("node") || summary.contains("frame-"));
+        // Once image data appears, the task is private: no part of it may enter the next
+        // model request, not even the earlier textual receipt.
         device.task.result(TaskSession.Effect.SENT, "data:image/jpeg;base64,fake");
         assertEquals("", device.task.historyReply(""));
+        assertEquals(ConversationHistory.Source.NOT_REPEATABLE, device.task.historySource());
     }
 
     @Test public void implicitInformationStillUsesTheModelToolLoop() {
@@ -440,7 +460,6 @@ public class TaskRunnerTest {
         assertEquals(1, weather.weatherCalls);
         assertEquals(2, weather.requests);
         assertTrue(weather.offered.get(1).contains("weather_query"));
-        assertTrue(weather.events.contains("wait450"));
         assertEquals(2, weather.screens);
         assertEquals("今天有雨，出门带伞。", weather.task.historyReply("今天有雨，出门带伞。"));
 
@@ -467,7 +486,8 @@ public class TaskRunnerTest {
             Device device = new Device(true);
             device.repeat = repeat;
             device.response = call("screen_tap", "x", 420, "y", 340);
-            assertTrue(device.run("帮我点一下右上角").contains("没能确认"));
+            String reply = device.run("帮我点一下右上角");
+            assertTrue(reply, reply.contains("没能确认结果"));
             assertEquals(1, device.actions);
             assertEquals(2, device.requests);
             assertTrue(device.sent.isEmpty());
@@ -543,6 +563,13 @@ public class TaskRunnerTest {
         assertTrue(Json.write(parts.get(1)).contains("data:image/jpeg;base64,frame-" + frame));
     }
 
+    private static void assertTextOnlyRequest(String body, List<Map<String, Object>> prefix) {
+        List<?> messages = (List<?>) Json.parse(body);
+        assertEquals(prefix, messages);
+        assertEquals(0, body.split("image_url", -1).length - 1);
+        assertEquals(0, body.split("data:image/", -1).length - 1);
+    }
+
     @Test public void httpRetriesRebuildTheFrameAndCannotReuseFailedAttemptData() throws IOException {
         List<String> attempts = Collections.synchronizedList(new ArrayList<>());
         try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
@@ -565,19 +592,42 @@ public class TaskRunnerTest {
             device.failFrame = 3;
             String user = "今天星期几";
             assertEquals("ok", device.run(user));
+            // HTTP 503 keeps the whole request frozen: every retry re-captures its own frame
+            // with the same shared 4-attempt budget and never reuses the failed attempt data.
+            // Attempt 3 hits the injected transient failure once and recovers inside its own
+            // capture budget, so no uploaded request needs the no-frame fallback.
             assertEquals(3, attempts.size());
-            assertEquals(3, device.screens);
-            for (int i = 0; i < 2; i++) {
-                assertSingleFrame(Json.write(Json.parseObject(attempts.get(i)).get("messages")),
-                        device.initial(user), i + 1);
+            assertEquals(4, device.screens);
+            assertSingleFrame(Json.write(Json.parseObject(attempts.get(0)).get("messages")),
+                    device.initial(user), 1);
+            assertSingleFrame(Json.write(Json.parseObject(attempts.get(1)).get("messages")),
+                    device.initial(user), 2);
+            assertSingleFrame(Json.write(Json.parseObject(attempts.get(2)).get("messages")),
+                    device.initial(user), 4);
+            for (String attempt : attempts) {
+                Map<?, ?> body = Json.parseObject(attempt);
+                assertEquals("auto", body.get("tool_choice"));
+                assertTrue(body.get("tools").toString().contains("screen_tap"));
+                assertTrue(body.get("tools").toString().contains("sharjeck_execute"));
+                assertTrue(body.get("tools").toString().contains("memory_save"));
             }
-            assertTrue(attempts.get(2).contains("本轮截图不可用"));
-            assertFalse(attempts.get(2).contains("image_url"));
-            assertFalse(attempts.get(2).contains("screen_tap"));
+            assertEquals(Json.write(Json.parseObject(attempts.get(0)).get("tools")),
+                    Json.write(Json.parseObject(attempts.get(1)).get("tools")));
+            assertEquals(Json.write(Json.parseObject(attempts.get(0)).get("tools")),
+                    Json.write(Json.parseObject(attempts.get(2)).get("tools")));
+            // No attempt ever carried the no-frame fallback or a stale frame from the
+            // previous attempt; each carried exactly one newest frame at the tail.
+            for (String attempt : attempts) {
+                assertFalse(attempt.contains("本轮截图不可用"));
+                assertEquals(1, attempt.split("data:image/", -1).length - 1);
+            }
+            assertFalse(attempts.get(0).contains("frame-2") || attempts.get(0).contains("frame-4"));
+            assertFalse(attempts.get(1).contains("frame-1") || attempts.get(1).contains("frame-4"));
+            assertFalse(attempts.get(2).contains("frame-1") || attempts.get(2).contains("frame-2"));
         }
     }
 
-    @Test public void singleActionWaitsAndReplacesOnlyTheTailWithoutOfferingAnyTools() {
+    @Test public void singleActionWaitsAndReplacesOnlyTheTailWithTheSameFrozenTools() {
         Device device = new Device(true);
         device.response = call("screen_tap", "x", 400, "y", 300);
         device.followUp = answer();
@@ -590,47 +640,68 @@ public class TaskRunnerTest {
         assertSingleFrame(second, prefix, 2);
         assertFalse(second.contains("frame-1") || second.contains("node-1") || second.contains("hint-1"));
         assertTrue(second.contains("frame-2") && second.contains("node-2") && second.contains("hint-2"));
-        assertTrue(device.offered.get(1).isEmpty());
+        assertEquals(device.offered.get(0), device.offered.get(1));
+        assertTrue(device.offered.get(1).contains("screen_tap"));
+        assertTrue(device.offered.get(1).contains("sharjeck_execute"));
+        assertTrue(device.offered.get(1).contains("memory_save"));
         assertEquals("[frame1, releaseImage, act, wait450, clear, frame2, releaseImage]", device.events.toString());
         assertTrue(device.task.completed);
     }
 
-    @Test public void captureFailureOrPermissionChangeDoesNotStopOrdinaryAnswers() {
+    @Test public void captureFailureOrPermissionChangeKeepsDeclarationsButStopsScreenActions() {
         for (boolean stale : new boolean[]{true, false}) {
             Device device = new Device(true);
             if (stale) device.revokeFrame = 1;
-            else device.failFrame = 1;
+            else {
+                device.failFrame = 1;
+                device.failFrameCount = FrameRetryPolicy.MAX_ATTEMPTS;
+            }
             device.response = answer();
-            assertEquals("好的", device.run("今天天气怎么样"));
+            assertEquals("好的", device.run("今天星期几"));
             assertFalse(device.bodies.get(0).contains("image_url"));
-            assertFalse(device.bodies.get(0).contains("node-"));
+            assertFalse(device.bodies.get(0).contains("\"nodes\""));
+            assertFalse(device.bodies.get(0).contains("node-1"));
+            assertFalse(device.bodies.get(0).contains("action_hint"));
             assertTrue(device.bodies.get(0).contains("本轮截图不可用，不得声称已看到最新画面。"));
-            assertFalse(device.offered.get(0).toString().contains("screen_"));
+            assertEquals(device.initial("今天星期几"), device.lastMessages.subList(0,
+                    device.initial("今天星期几").size()));
+            assertTrue(device.offered.get(0).contains("screen_tap"));
+            assertTrue(device.offered.get(0).contains("sharjeck_execute"));
+            assertTrue(device.offered.get(0).contains("memory_save"));
+            assertEquals(0, device.actions);
         }
     }
 
-    @Test public void failedSecondFrameDisablesEvenMultiStepScreenActions() {
+    @Test public void failedSecondFrameDisablesExecutionWithoutRemovingDeclarations() {
         Device device = new Device(true);
         device.response = call("screen_key", "key", "enter");
         device.repeat = true;
+        device.followUp = new ChatResponse("已经完成", Collections.emptyList(), "stop");
         device.failFrame = 2;
-        device.run("帮我找到这部电视剧然后全屏");
+        device.failFrameCount = FrameRetryPolicy.MAX_ATTEMPTS;
+        String reply = device.run("帮我找到这部电视剧然后全屏");
+        assertTrue(reply, reply.contains("没能确认"));
         assertFalse(device.task.confirmationOnly);
         assertEquals(1, device.actions);
         assertFalse(device.bodies.get(1).contains("image_url"));
         assertFalse(device.bodies.get(1).contains("node-1"));
-        assertFalse(device.offered.get(1).toString().contains("screen_"));
-        assertFalse(device.task.completed);
+        assertEquals(device.offered.get(0), device.offered.get(1));
+        assertTrue(device.offered.get(1).contains("screen_tap"));
+        assertTrue(device.task.completed);
+        assertEquals(ConversationHistory.Source.ACTION_RECEIPT,
+                device.task.historySource());
     }
 
-    @Test public void missingFrameAfterNativeSearchCannotAuthorizeARepeatSearch() {
+    @Test public void missingFrameAfterNativeSearchCannotAuthorizeARepeatSearchOrBlindAction() {
         Device device = new Device(true);
         device.response = call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true);
         device.repeat = true;
         device.failFrame = 2;
         device.run("我想看电视剧西游记");
         assertEquals(1, device.sent.size());
-        assertFalse(device.offered.get(1).contains("sharjeck_execute"));
+        assertEquals(device.offered.get(0), device.offered.get(1));
+        assertTrue(device.offered.get(1).contains("sharjeck_execute"));
+        assertEquals(0, device.actions);
     }
 
     @Test public void incompleteFilteredAndEchoedResultsCannotBeSaved() {
@@ -797,21 +868,29 @@ public class TaskRunnerTest {
         Device device = new Device(true);
         device.response = call("screen_key", "key", "enter");
         device.failFrame = 2;
+        device.failFrameCount = FrameRetryPolicy.MAX_ATTEMPTS;
         device.followUp = new ChatResponse("已成功播放", Collections.emptyList(), "stop");
-        assertTrue(device.run("帮我点一下").contains("没能确认"));
-        assertFalse(device.task.completed);
+        String reply = device.run("帮我点一下");
+        assertTrue(reply, reply.contains("没能确认结果"));
+        assertFalse(reply.contains("已成功播放"));
+        assertTrue(device.task.completed);
+        assertEquals(ConversationHistory.Source.ACTION_RECEIPT,
+                device.task.historySource());
     }
 
-    @Test public void eighthModelTurnNeverExecutesAnUnreviewedSideEffect() {
+    @Test public void modelMayExecutePastEightTurnsUntilItsGoalCompletes() {
         Device device = new Device(true);
-        device.repeat = true;
-        device.response = call("screen_key", "key", "enter");
+        for (int i = 0; i < 11; i++) {
+            device.sequence.add(call("screen_tap", "x", 100 + i * 25, "y", 100));
+        }
+        device.sequence.add(answer());
 
         String reply = device.run("帮我找到这部电视剧然后全屏");
 
-        assertEquals(8, device.requests);
-        assertTrue(device.offered.get(7).isEmpty());
-        assertEquals(7, device.actions);
-        assertTrue(reply.contains("没能确认"));
+        assertEquals(11, device.actions);
+        assertEquals("好的", reply);
+        for (List<String> tools : device.offered) assertEquals(device.offered.get(0), tools);
+        assertTrue(device.offered.get(10).contains("screen_tap"));
+        assertTrue(device.offered.get(10).contains("sharjeck_execute"));
     }
 }

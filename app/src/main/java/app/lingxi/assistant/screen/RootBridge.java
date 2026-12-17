@@ -117,7 +117,17 @@ final class RootBridge {
         ByteArrayOutputStream image = new ByteArrayOutputStream();
         byte[] buffer = new byte[64 * 1024];
         try {
-            published = publish(RootCommands.captureStream(), callGeneration);
+            try {
+                published = publish(RootCommands.captureStream(), callGeneration);
+            } catch (CancelToken.CancelledException cancelled) {
+                throw cancelled;
+            } catch (IOException unavailable) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.BRIDGE_UNAVAILABLE,
+                        "screenshot bridge directory unavailable", unavailable);
+            } catch (IllegalStateException busy) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.BRIDGE_BUSY,
+                        "screenshot bridge request could not be published", busy);
+            }
             String fifoPath = STREAM_DIRECTORY + "/" + published.id + ".fifo";
             long deadlineNanos = deadlineNanos(timeoutMs);
             while (System.nanoTime() - deadlineNanos < 0) {
@@ -130,7 +140,8 @@ final class RootBridge {
                             // The daemon finished without ever creating the FIFO (stale or
                             // foreign daemon): fail now instead of retrying to the deadline.
                             completed = true;
-                            throw new IllegalStateException(
+                            throw FrameCaptureException.of(
+                                    FrameCaptureException.Reason.BRIDGE_UNAVAILABLE,
                                     "screenshot fifo unavailable, daemon status: "
                                             + readFirstLine(published.done));
                         }
@@ -138,6 +149,10 @@ final class RootBridge {
                         // inside the same monotonic deadline instead of failing the task.
                         Thread.sleep(POLL_INTERVAL_MS);
                         continue;
+                    } catch (IOException unavailable) {
+                        throw FrameCaptureException.of(
+                                FrameCaptureException.Reason.BRIDGE_UNAVAILABLE,
+                                "screenshot fifo could not be opened", unavailable);
                     }
                 }
                 int read = stream.read(buffer, 0, buffer.length);
@@ -150,12 +165,20 @@ final class RootBridge {
                 // read == 0 is ambiguous (writer not open yet / EAGAIN / EOF); only the done
                 // marker decides completion, followed by one final drain.
                 if (published.done.isFile()) {
-                    requireSuccess(published.done);
+                    try {
+                        requireSuccess(published.done);
+                    } catch (IllegalStateException rejected) {
+                        throw FrameCaptureException.of(
+                                FrameCaptureException.Reason.BRIDGE_UNAVAILABLE,
+                                "screenshot bridge rejected the capture", rejected);
+                    }
                     int tail;
                     while ((tail = stream.read(buffer, 0, buffer.length)) > 0) {
                         checkCurrent(callGeneration);
                         if (System.nanoTime() - deadlineNanos >= 0) {
-                            throw new IllegalStateException("root bridge timed out");
+                            throw FrameCaptureException.of(
+                                    FrameCaptureException.Reason.CAPTURE_TIMEOUT,
+                                    "screenshot stream timed out");
                         }
                         appendCapped(image, buffer, tail);
                     }
@@ -165,18 +188,26 @@ final class RootBridge {
                     if (screenshot.length == 0) {
                         // A zero-byte capture is a daemon failure, not a usable frame; never
                         // hand it to the decoder or the model.
-                        throw new IllegalStateException("screenshot stream was empty");
+                        throw FrameCaptureException.of(FrameCaptureException.Reason.EMPTY_IMAGE,
+                                "screenshot stream was empty");
                     }
                     return screenshot;
                 }
                 Thread.sleep(POLL_INTERVAL_MS);
             }
-            throw new IllegalStateException("root bridge timed out");
+            throw FrameCaptureException.of(FrameCaptureException.Reason.CAPTURE_TIMEOUT,
+                    "screenshot bridge timed out");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new CancelToken.CancelledException();
+        } catch (FrameCaptureException failure) {
+            throw failure;
         } catch (IOException e) {
-            throw new IllegalStateException("screenshot stream failed", e);
+            throw FrameCaptureException.of(FrameCaptureException.Reason.BRIDGE_BUSY,
+                    "screenshot stream failed", e);
+        } catch (IllegalStateException failure) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.BRIDGE_BUSY,
+                    "screenshot bridge failed", failure);
         } finally {
             // The draining thread owns its descriptor end-to-end: closing here avoids any
             // cross-thread close race with the read loop above.
@@ -303,7 +334,7 @@ final class RootBridge {
 
     private static void appendCapped(ByteArrayOutputStream image, byte[] buffer, int read) {
         if (image.size() + read > MAX_SCREENSHOT_BYTES) {
-            throw new IllegalStateException(
+            throw FrameCaptureException.of(FrameCaptureException.Reason.UNKNOWN,
                     "screenshot exceeds " + MAX_SCREENSHOT_BYTES + " bytes");
         }
         image.write(buffer, 0, read);

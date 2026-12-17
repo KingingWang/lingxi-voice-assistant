@@ -1,11 +1,13 @@
 package app.lingxi.assistant.screen;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import org.junit.Test;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -90,5 +92,56 @@ public final class ScreenControllerWaitTest {
     @Test public void bridgeAvailabilityIsFalseWithoutDeployedDirectory() {
         assertTrue("a missing bridge directory must report unavailable",
                 !RootBridge.isAvailable(MISSING_BRIDGE_DIR));
+    }
+
+    @Test public void recognizerAndEmptyWindowWaitsShareTheCaptureDeadline() {
+        for (String packageName : new String[]{"com.peasun.aispeech", ""}) {
+            AtomicLong now = new AtomicLong();
+            ScreenController.WindowSource window = window(packageName);
+            ScreenController controller = new ScreenController(100, 100,
+                    new RootBridge(MISSING_BRIDGE_DIR), now::get, window, null,
+                    now::addAndGet);
+            controller.beginTask(new CancelToken(), () -> 60_000L, () -> true);
+
+            FrameCaptureException failure = null;
+            try {
+                controller.observe(140L);
+            } catch (FrameCaptureException error) {
+                failure = error;
+            }
+            assertEquals(packageName, FrameCaptureException.Reason.DEADLINE_REACHED,
+                    failure == null ? null : failure.getReason());
+            assertTrue("wait exceeded its budget: " + now.get(), now.get() <= 150L);
+        }
+    }
+
+    @Test public void insufficientScreenshotBudgetStopsBeforePublishingBridgeWork() {
+        AtomicLong now = new AtomicLong();
+        ScreenController controller = new ScreenController(100, 100,
+                new RootBridge(MISSING_BRIDGE_DIR), now::get, window("com.example.tv"),
+                null, now::addAndGet);
+        controller.beginTask(new CancelToken(), () -> 60_000L, () -> true);
+
+        FrameCaptureException failure = null;
+        try {
+            controller.observe(500L);
+        } catch (FrameCaptureException error) {
+            failure = error;
+        }
+        assertEquals(FrameCaptureException.Reason.DEADLINE_REACHED,
+                failure == null ? null : failure.getReason());
+    }
+
+    private static ScreenController.WindowSource window(String packageName) {
+        return new ScreenController.WindowSource() {
+            @Override public String packageName() { return packageName; }
+            @Override public int windowId() { return 7; }
+            @Override public long changeSequence() { return 1L; }
+            @Override public NodeIndex nodes(int width, int height) {
+                return new NodeIndex(new ArrayList<NodeIndex.Node>(), true, false,
+                        new ArrayList<int[]>());
+            }
+            @Override public int[] liveCenter(NodeIndex index, int id) { return null; }
+        };
     }
 }

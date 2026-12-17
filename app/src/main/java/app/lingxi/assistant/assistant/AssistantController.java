@@ -33,6 +33,7 @@ import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.prompt.PromptAssets;
 import app.lingxi.assistant.safety.CommandSafety;
+import app.lingxi.assistant.screen.FrameCaptureException;
 import app.lingxi.assistant.screen.ScreenController;
 import app.lingxi.assistant.sharjeck.SharjeckClient;
 
@@ -45,6 +46,7 @@ public final class AssistantController {
     private static final String TAG = "LingxiController";
     private final TaskGate gate = new TaskGate();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService finalizer = Executors.newSingleThreadExecutor();
     private final ExecutorService captures = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -120,8 +122,11 @@ public final class AssistantController {
         }
         history.blockRepeat();
         task.budget = new TaskBudget(task.clock.getAsLong());
+        task.user = utterance;
         AndroidPort device = port != null ? port : new AndroidPort(task);
         port = device;
+        task.runner = new TaskRunner(task, device, utterance, directCommands,
+                VideoProfiles.production(context));
         status(task, "正在处理");
         feedback.emit(generation, FeedbackEvent.Type.PROCESSING, "");
         scheduleExpiry(task);
@@ -180,6 +185,7 @@ public final class AssistantController {
         gate.begin();
         nativeClient.stopSpeech();
         worker.shutdownNow();
+        finalizer.shutdownNow();
         captures.shutdownNow();
         scheduler.shutdownNow();
     }
@@ -192,7 +198,8 @@ public final class AssistantController {
         gate.finish(current.generation);
         if (current.timeout != null) current.timeout.cancel(false);
         if (current.reminder != null) current.reminder.cancel(false);
-        current.token.cancel();
+        if (current.finalWork != null) current.finalWork.cancel(true);
+        current.cancel();
         current.nativeSearches.cancel(current.generation);
         if (interrupt && current.worker != null) current.worker.cancel(true);
         if (port != null) port.closeScreen();
@@ -201,15 +208,14 @@ public final class AssistantController {
     }
 
     private void run(TaskSession task, AndroidPort device, String user) {
-        TaskRunner runner = new TaskRunner(task, device, user, directCommands,
-                VideoProfiles.production(context));
+        TaskRunner runner = task.runner;
         String reply;
         try {
             reply = runner.run();
         } catch (CancelToken.CancelledException ignored) {
             return;
         } catch (TaskSession.Expired e) {
-            expire(task);
+            beginFinalization(task);
             return;
         } catch (RuntimeException e) {
             Log.w(TAG, "task stopped: " + e.getClass().getSimpleName());
@@ -217,18 +223,28 @@ public final class AssistantController {
         } finally {
             device.closeScreen();
             // Only this worker mutates the notebook; clear it after the runner has stopped.
-            task.notebook.clear();
-            task.goal = null;
+            if (task.phase() != TaskSession.Phase.FINALIZING) {
+                task.notebook.clear();
+                task.goal = null;
+            }
         }
+        if (task.phase() == TaskSession.Phase.FINALIZING) return;
+        task.metrics.executionMs = task.clock.getAsLong() - task.budget.startedAtMs();
         complete(task, user, reply);
     }
 
     private synchronized void complete(TaskSession task, String user, String reply) {
         if (current != task) return;
         if (task.remaining() == 0) {
-            expire(task);
+            beginFinalization(task);
             return;
         }
+        if (!task.completeRunning()) return;
+        deliver(task, user, reply);
+    }
+
+    private void deliver(TaskSession task, String user, String reply) {
+        Log.i(TAG, "task metrics " + task.metrics.summary());
         boolean delivered = reply.isEmpty() || nativeClient.speak(reply);
         long speechId = ++speechSequence;
         if (task.outcome != null) {
@@ -253,19 +269,58 @@ public final class AssistantController {
     }
 
     private void scheduleExpiry(TaskSession task) {
-        task.timeout = scheduler.schedule(() -> expire(task), task.remaining(), TimeUnit.MILLISECONDS);
+        task.timeout = scheduler.schedule(() -> beginFinalization(task),
+                task.remaining(), TimeUnit.MILLISECONDS);
     }
 
-    private synchronized void expire(TaskSession task) {
-        if (current != task || task.remaining() > 0) return;
+    private synchronized void beginFinalization(TaskSession task) {
+        if (current != task || !task.beginFinalization()) return;
+        task.metrics.executionMs = task.clock.getAsLong() - task.budget.startedAtMs();
         history.blockRepeat();
+        if (task.reminder != null) task.reminder.cancel(false);
+        task.finalWork = finalizer.submit(() -> runFinal(task));
+        task.timeout = scheduler.schedule(() -> forceFinalDeadline(task),
+                task.finalRemaining(), TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void forceFinalDeadline(TaskSession task) {
+        if (current != task || task.phase() != TaskSession.Phase.FINALIZING) return;
+        task.finalToken.cancel();
+        if (task.finalWork != null) task.finalWork.cancel(true);
+        completeFinal(task, OutcomePolicy.expiry(task));
+    }
+
+    private void runFinal(TaskSession task) {
+        AndroidPort device = new AndroidPort(task, true);
+        long started = task.clock.getAsLong();
+        String reply;
+        try {
+            reply = task.runner.finishTimedOut(device);
+        } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
+            return;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "finalization stopped: " + error.getClass().getSimpleName());
+            reply = OutcomePolicy.expiry(task);
+        } finally {
+            task.metrics.finalizationMs = task.clock.getAsLong() - started;
+            device.closeScreen();
+            task.notebook.clear();
+            task.goal = null;
+        }
+        completeFinal(task, reply);
+    }
+
+    private synchronized void completeFinal(TaskSession task, String reply) {
+        if (current != task || !task.completeFinal()) return;
+        if (task.metrics.finalizationMs == 0L) {
+            task.metrics.finalizationMs = Math.max(0L,
+                    task.clock.getAsLong() - task.budget.deadlineMs());
+        }
         boolean submitted = task.submitted || task.dispatchUnknown
                 || task.effect == TaskSession.Effect.SENT;
         feedback.emit(task.generation, submitted ? FeedbackEvent.Type.UNCONFIRMED
                 : FeedbackEvent.Type.TIMEOUT, "");
-        terminate(true);
-        nativeClient.speak(OutcomePolicy.expiry(task));
-        status(task, "操作超时，正在等待唤醒");
+        deliver(task, task.user, reply);
     }
 
     private void status(TaskSession task, String text) {
@@ -279,28 +334,47 @@ public final class AssistantController {
         final MemoryStore memory;
         final ScreenController screen;
         final FrameSlot<ScreenController.Observation> frames;
+        final CancelToken ioToken;
+        final boolean finalIo;
         ChatClient client;
         private boolean screenClosed;
         private long frameWaitMs;
 
         AndroidPort(TaskSession task) {
+            this(task, false);
+        }
+
+        AndroidPort(TaskSession task, boolean finalIo) {
             this.task = task;
+            this.finalIo = finalIo;
+            ioToken = finalIo ? task.finalToken : task.token;
             memory = new MemoryStore(context, task.settings.scope);
             DisplayMetrics metrics = new DisplayMetrics();
             WindowManager windows = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
             if (windows != null) windows.getDefaultDisplay().getRealMetrics(metrics);
             screen = new ScreenController(metrics.widthPixels, metrics.heightPixels);
-            screen.beginTask(task.token, () -> task.budget == null ? 6000L : task.remaining(),
-                    () -> task.budget.tryScreenAction(task.clock.getAsLong()),
+            screen.beginTask(ioToken, this::remainingIo,
+                    () -> !finalIo && task.budget.tryScreenAction(task.clock.getAsLong()),
                     () -> settings.mayShareScreen(task.settings),
                     () -> feedback.emit(task.generation, FeedbackEvent.Type.DISMISS, ""));
             frames = new FrameSlot<>(captures,
-                    () -> !task.token.isCancelled() && gate.isActive(task.generation),
-                    () -> {
+                    () -> !ioToken.isCancelled() && gate.isActive(task.generation),
+                    timeout -> {
                         if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
-                        return screen.observe();
+                        return screen.observe(timeout);
                     }, screen::canReuseObservation, screen::clearObservation);
         }
+
+        private long remainingIo() {
+            return finalIo ? task.finalRemaining() : task.remaining();
+        }
+
+        private void checkIo() {
+            if (finalIo) task.checkFinal();
+            else task.check();
+        }
+
+        @Override public boolean usesExternalFinalizer() { return true; }
 
         synchronized void closeScreen() {
             if (screenClosed) return;
@@ -319,7 +393,7 @@ public final class AssistantController {
 
         private boolean send(String command, boolean discardUnobservedPreview) {
             synchronized (AssistantController.this) {
-                task.check();
+                checkIo();
                 if (client == null && discardUnobservedPreview) {
                     closeScreen(); // Local fast path: discard the ASR preview now.
                 }
@@ -334,17 +408,8 @@ public final class AssistantController {
 
         @Override public boolean remember(String preference) {
             synchronized (AssistantController.this) {
-                task.check();
+                checkIo();
                 return memory.save(preference);
-            }
-        }
-
-        @Override public void extend() {
-            synchronized (AssistantController.this) {
-                task.check();
-                task.budget.extendForVideo();
-                task.timeout.cancel(false);
-                scheduleExpiry(task);
             }
         }
 
@@ -362,10 +427,13 @@ public final class AssistantController {
             } catch (IOException e) {
                 throw new IllegalStateException("Prompt assets unavailable", e);
             }
-            client = new ChatClient(task.settings.url, task.settings.key);
+            client = new ChatClient(task.settings.url, task.settings.key, finalRequest -> {
+                task.metrics.httpAttempts++;
+                if (finalRequest) task.metrics.finalHttpAttempts++;
+            });
             List<ConversationHistory.Turn> previous;
             synchronized (AssistantController.this) {
-                task.check();
+                checkIo();
                 previous = history.snapshot(task);
             }
             String activeTemplate = template;
@@ -375,18 +443,24 @@ public final class AssistantController {
                     memory.prompt(), previous, user);
         }
 
-        @Override public Map<String, McpTool> discover(String user) {
-            return tools.discover(task, user);
+        @Override public Map<String, McpTool> discover() {
+            String summaryBefore = tools.lastSummary();
+            long started = task.clock.getAsLong();
+            Map<String, McpTool> discovered = tools.discover(task);
+            task.metrics.mcpDiscoveryMs += task.clock.getAsLong() - started;
+            if (!summaryBefore.equals(tools.lastSummary())) {
+                Log.i(TAG, tools.lastSummary());
+            }
+            return discovered;
         }
 
         @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
-            task.check();
+            checkIo();
             long start = task.clock.getAsLong();
             frameWaitMs = 0;
             ChatResponse response;
             try {
-                response = client.stream(source, task.settings.model, task.token,
-                        task.remaining());
+                response = client.stream(source, task.settings.model, ioToken, remainingIo());
             } catch (ChatClient.HttpStatusException error) {
                 // Status only: response bodies may echo prompts, credentials or image data.
                 Log.w(TAG, "model HTTP status=" + error.getStatus());
@@ -410,14 +484,46 @@ public final class AssistantController {
                     + "; finish=" + response.getFinishReason()
                     + "; contentChars=" + (response.getContent() == null
                     ? 0 : response.getContent().length()));
+            task.metrics.frameWaitMs += frameWaitMs;
             return response;
         }
 
+        @Override public ChatResponse askFinal(ChatClient.RequestSource source) throws IOException {
+            checkIo();
+            frameWaitMs = 0;
+            if (client == null) {
+                client = new ChatClient(task.settings.url, task.settings.key, finalRequest -> {
+                    task.metrics.httpAttempts++;
+                    if (finalRequest) task.metrics.finalHttpAttempts++;
+                });
+            }
+            try {
+                return client.streamFinal(source, task.settings.model, ioToken, remainingIo());
+            } finally {
+                task.metrics.frameWaitMs += frameWaitMs;
+            }
+        }
+
+        @Override public void checkConfiguration() {
+            AppSettings.Snapshot live = settings.snapshot();
+            if (!live.url.equals(task.settings.url) || !live.key.equals(task.settings.key)
+                    || !live.model.equals(task.settings.model) || !live.scope.equals(task.settings.scope)
+                    || !live.mcp.equals(task.settings.mcp)) {
+                task.cancel();
+                throw new CancelToken.CancelledException();
+            }
+        }
+
         @Override public Map<String, Object> observe() {
-            task.check();
-            if (!settings.mayShareScreen(task.settings) || task.remaining() < 1800L) {
+            checkIo();
+            if (!settings.mayShareScreen(task.settings)
+                    || !finalIo && task.remaining() < 1800L) {
                 frames.close();
-                throw new IllegalStateException("capture unavailable");
+                if (!settings.mayShareScreen(task.settings)) {
+                    throw new SecurityException("screen permission revoked");
+                }
+                throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                        "capture deadline reached");
             }
             if (task.review && !task.reviewAnnounced) {
                 task.reviewAnnounced = true;
@@ -425,7 +531,15 @@ public final class AssistantController {
             }
             long start = task.clock.getAsLong();
             try {
-                return frames.take(Math.min(7000L, task.remaining() - 1500L)).toMap();
+                long limit = finalIo ? Math.max(0L,
+                        Math.min(1500L, task.finalRemaining() - 3000L))
+                        : Math.min(7000L, task.remaining() - 1500L);
+                if (limit <= 0L) {
+                    throw FrameCaptureException.of(
+                            FrameCaptureException.Reason.DEADLINE_REACHED,
+                            "capture deadline reached");
+                }
+                return frames.take(limit).toMap();
             } finally {
                 frameWaitMs += task.clock.getAsLong() - start;
             }
@@ -442,26 +556,39 @@ public final class AssistantController {
         }
 
         @Override public void awaitChange(long limitMs) {
-            screen.awaitChange(Math.min(limitMs, task.remaining()));
+            screen.awaitChange(Math.min(limitMs, remainingIo()));
         }
 
         @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
-            task.check();
+            checkIo();
             return screen.currentFacts();
         }
 
         @Override public app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
-            task.check();
+            checkIo();
             return screen.probeFacts();
         }
 
         @Override public app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
-            task.check();
-            if (!settings.mayShareScreen(task.settings) || task.remaining() < 1800L) {
-                throw new IllegalStateException("capture unavailable");
+            checkIo();
+            if (!settings.mayShareScreen(task.settings)
+                    || !finalIo && task.remaining() < 1800L) {
+                if (!settings.mayShareScreen(task.settings)) {
+                    throw new SecurityException("screen permission revoked");
+                }
+                throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                        "capture deadline reached");
             }
             try {
-                frames.take(Math.min(7000L, task.remaining() - 1500L));
+                long limit = finalIo ? Math.max(0L,
+                        Math.min(1500L, task.finalRemaining() - 3000L))
+                        : Math.min(7000L, task.remaining() - 1500L);
+                if (limit <= 0L) {
+                    throw FrameCaptureException.of(
+                            FrameCaptureException.Reason.DEADLINE_REACHED,
+                            "capture deadline reached");
+                }
+                frames.take(limit);
                 return screen.currentFacts();
             } finally {
                 // The deterministic inner loop may immediately tap a node from this exact
@@ -476,11 +603,11 @@ public final class AssistantController {
         }
 
         @Override public long remainingMs() {
-            return task.remaining();
+            return remainingIo();
         }
 
         @Override public long markBeforeAction() {
-            task.check();
+            checkIo();
             screen.markExternalAction();
             return screen.lastActionSequence();
         }
@@ -489,12 +616,12 @@ public final class AssistantController {
             // Guarded actions refresh the marker immediately before dispatch; native search
             // keeps the marker captured by markBeforeAction(). Use the later monotonic value.
             long marker = Math.max(beforeSequence, screen.lastActionSequence());
-            screen.awaitChangeSince(marker, Math.min(limitMs, task.remaining()));
+            screen.awaitChangeSince(marker, Math.min(limitMs, remainingIo()));
         }
 
         @Override public String act(ToolCall call) {
             if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
-            task.check();
+            checkIo();
             String result;
             switch (call.getName()) {
                 case "screen_key":
@@ -516,11 +643,11 @@ public final class AssistantController {
         }
 
         @Override public String weather(String day) throws IOException {
-            task.check();
+            checkIo();
             feedback.emit(task.generation, FeedbackEvent.Type.QUERY_WEATHER, "");
             try {
-                WeatherResult result = information.weatherResult(day, task.token,
-                        Math.min(8_000L, task.remaining()));
+                WeatherResult result = information.weatherResult(day, ioToken,
+                        Math.min(8_000L, remainingIo()));
                 Log.i(TAG, "direct weather source=" + information.lastWeatherSource()
                         + "; resultChars=" + result.text().length());
                 feedback.emitWeather(task.generation, new FeedbackEvent.WeatherCard(
@@ -536,11 +663,11 @@ public final class AssistantController {
         }
 
         @Override public String news(String category) throws IOException {
-            task.check();
+            checkIo();
             feedback.emit(task.generation, FeedbackEvent.Type.QUERY_NEWS, "");
             try {
-                String result = information.news(category, task.token,
-                        Math.min(6_000L, task.remaining()));
+                String result = information.news(category, ioToken,
+                        Math.min(6_000L, remainingIo()));
                 Log.i(TAG, "direct news resultChars=" + result.length());
                 feedback.emit(task.generation, FeedbackEvent.Type.QUERY_DONE, "");
                 return result;

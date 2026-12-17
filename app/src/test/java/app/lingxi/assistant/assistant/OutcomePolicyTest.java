@@ -37,9 +37,9 @@ public final class OutcomePolicyTest {
         TaskSession task = task();
         task.submitted = true;
         task.result(TaskSession.Effect.INFO, "今天晴");
-        assertEquals("指令已发出，但没能确认结果。", OutcomePolicy.incomplete(task));
+        assertEquals("今天晴；另有指令已发出，但没能确认结果。", OutcomePolicy.incomplete(task));
         task.dispatchUnknown = true;
-        assertEquals("没能确认指令是否发出。", OutcomePolicy.incomplete(task));
+        assertEquals("今天晴；没能确认指令是否发出。", OutcomePolicy.incomplete(task));
     }
 
     @Test public void memoryReceiptKeepsItsOriginalMeaning() {

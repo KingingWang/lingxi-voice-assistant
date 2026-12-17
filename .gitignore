@@ -3,6 +3,8 @@
 local.properties
 .idea/
 .omx/
+.codex-build/
+.codex-isolated-build.gradle
 .toolchain/
 *.iml
 *.jks

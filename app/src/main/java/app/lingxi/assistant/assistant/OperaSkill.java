@@ -184,7 +184,7 @@ final class OperaSkill {
 
     private boolean act(int nodeId, ScreenFacts facts, String actionType) {
         task.check();
-        if (facts == null || port.usedActions() >= TaskBudget.MAX_SCREEN_ACTIONS
+        if (facts == null
                 || port.remainingMs() <= MIN_REMAINING_MS) {
             return false;
         }
@@ -198,19 +198,25 @@ final class OperaSkill {
         if (!task.notebook.recordAction(page, target, actionType, "")) return false;
         task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.IN_FLIGHT);
         long marker = port.markBeforeAction();
+        task.beginSideEffect();
         try {
             port.act(new ToolCall("local-opera-" + stepId, "screen_tap",
                     Json.obj("node_id", String.valueOf(nodeId))));
-            task.submitted = true;
+            task.endSideEffect(true);
+            task.check();
             task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.SENT);
         } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
+            if (stopped instanceof TaskSession.Expired) task.unknown();
+            task.endSideEffect(false);
             throw stopped;
         } catch (ScreenSafety.ScreenSafetyException | SecurityException blocked) {
+            task.endSideEffect(false);
             task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.REJECTED);
             throw blocked;
         } catch (RuntimeException uncertain) {
+            task.endSideEffect(false);
             task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.UNKNOWN);
-            task.dispatchUnknown = true;
+            task.unknown();
             port.trace("opera action " + actionType + " stopped");
             throw uncertain;
         } finally {

@@ -15,7 +15,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Minimal MCP client over Streamable HTTP.
@@ -36,6 +40,7 @@ public final class McpClient {
     private volatile String negotiatedProtocol = PROTOCOL_2026_07_28;
     private volatile String sessionId = "";
     private volatile boolean initialized;
+    private volatile boolean lastListComplete;
 
     public McpClient(McpConfig config) {
         if (config == null) {
@@ -49,9 +54,14 @@ public final class McpClient {
     }
 
     /** Local OpenAI tool name: mcp_{endpoint}_{remoteTool}. */
+    public static String localToolName(McpConfig endpoint, String remoteToolName) {
+        String endpointName = endpoint.getName().isEmpty() ? "server" : endpoint.getName();
+        return sanitize("mcp_" + endpointName + "_" + remoteToolName);
+    }
+
+    /** Instance form retained for existing single-endpoint callers and tests. */
     public String localToolName(String remoteToolName) {
-        String endpoint = config.getName().isEmpty() ? "server" : config.getName();
-        return sanitize("mcp_" + endpoint + "_" + remoteToolName);
+        return localToolName(config, remoteToolName);
     }
 
     /** Currently negotiated protocol version, exposed for tests and diagnostics. */
@@ -60,6 +70,7 @@ public final class McpClient {
     }
 
     public synchronized void initialize(CancelToken token, long timeoutMs) throws IOException {
+        long deadline = deadlineAfter(timeoutMs);
         initialized = false;
         sessionId = "";
         negotiatedProtocol = PROTOCOL_2026_07_28;
@@ -67,44 +78,72 @@ public final class McpClient {
                 "protocolVersion", PROTOCOL_2026_07_28,
                 "capabilities", Json.obj(),
                 "clientInfo", Json.obj("name", "lingxi-voice-assistant", "version", "0.2.0"));
-        Map<String, Object> response = rpc("initialize", params, token, timeoutMs);
+        Map<String, Object> response = rpc("initialize", params, token,
+                requireRemaining(deadline));
         Object protocol = response.get("protocolVersion");
         if (!PROTOCOL_2025_11_25.equals(protocol) && !PROTOCOL_2026_07_28.equals(protocol)) {
             throw new IOException("unsupported MCP protocol version");
         }
         negotiatedProtocol = (String) protocol;
         post(Json.obj("jsonrpc", "2.0", "method", "notifications/initialized"),
-                false, false, -1L, token, timeoutMs);
+                false, false, -1L, token, requireRemaining(deadline));
         initialized = true;
     }
 
     /** Discovers tools and keeps only locally allowed names. */
     public List<McpTool> listTools(CancelToken token, long timeoutMs) throws IOException {
-        ensureInitialized(token, timeoutMs);
-        Map<String, Object> response = rpc("tools/list", Json.obj(), token, timeoutMs);
-        Object toolsValue = response.get("tools");
-        List<McpTool> tools = new ArrayList<>();
-        if (!(toolsValue instanceof List)) {
-            return tools;
-        }
-        for (Object item : (List<?>) toolsValue) {
-            if (!(item instanceof Map)) {
-                continue;
+        long deadline = deadlineAfter(timeoutMs);
+        ensureInitialized(token, requireRemaining(deadline));
+        Map<String, McpTool> tools = new LinkedHashMap<>();
+        Set<String> cursors = new HashSet<>();
+        String cursor = "";
+        lastListComplete = false;
+        while (true) {
+            long remaining = remainingMs(deadline);
+            if (remaining <= 0L) return new ArrayList<>(tools.values());
+            Map<String, Object> params = Json.obj();
+            if (!cursor.isEmpty()) params.put("cursor", cursor);
+            Map<String, Object> response = rpc("tools/list", params, token, remaining);
+            Object toolsValue = response.get("tools");
+            if (!(toolsValue instanceof List)) throw new IOException("MCP tools/list missing tools");
+            for (Object item : (List<?>) toolsValue) {
+                if (!(item instanceof Map)) continue;
+                Map<?, ?> tool = (Map<?, ?>) item;
+                Object nameValue = tool.get("name");
+                if (!(nameValue instanceof String)) continue;
+                String name = (String) nameValue;
+                if (!config.isToolAllowed(name)) continue;
+                Object schemaValue = tool.get("inputSchema");
+                if (!(schemaValue instanceof Map)) continue;
+                Map<String, Object> schema = sortedSchema(schemaValue);
+                // A repeated page or a misbehaving server may return the same tool twice.
+                // Keep the first complete definition; never let duplicates inflate the catalog.
+                if (!tools.containsKey(name)) {
+                    tools.put(name, new McpTool(this, name,
+                            tool.get("description") == null ? ""
+                                    : String.valueOf(tool.get("description")),
+                            schema));
+                }
             }
-            Map<?, ?> tool = (Map<?, ?>) item;
-            String name = String.valueOf(tool.get("name"));
-            if (!config.isToolAllowed(name)) {
-                continue;
+            if (tools.keySet().containsAll(config.getAllowedTools())) {
+                lastListComplete = true;
+                return new ArrayList<>(tools.values());
             }
-            Object schemaValue = tool.get("inputSchema");
-            Map<String, Object> schema = schemaValue instanceof Map
-                    ? copyMap(schemaValue) : Json.obj("type", "object");
-            tools.add(new McpTool(this, name,
-                    tool.get("description") == null ? "" : String.valueOf(tool.get("description")),
-                    schema));
+            Object next = response.get("nextCursor");
+            String nextCursor = next instanceof String ? ((String) next).trim() : "";
+            if (nextCursor.isEmpty()) {
+                lastListComplete = tools.keySet().containsAll(config.getAllowedTools());
+                return new ArrayList<>(tools.values());
+            }
+            if (!cursors.add(nextCursor)) {
+                lastListComplete = false;
+                return new ArrayList<>(tools.values());
+            }
+            cursor = nextCursor;
         }
-        return tools;
     }
+
+    public boolean isLastListComplete() { return lastListComplete; }
 
     /** Executes an allowed remote tool and returns its textual content. */
     public String callTool(String remoteToolName, Map<String, Object> arguments,
@@ -112,11 +151,13 @@ public final class McpClient {
         if (!config.isToolAllowed(remoteToolName)) {
             throw new IOException("MCP tool not allowed: " + remoteToolName);
         }
-        ensureInitialized(token, timeoutMs);
+        long deadline = deadlineAfter(timeoutMs);
+        ensureInitialized(token, requireRemaining(deadline));
         Map<String, Object> params = Json.obj(
                 "name", remoteToolName,
                 "arguments", arguments == null ? Json.obj() : arguments);
-        Map<String, Object> response = rpc("tools/call", params, token, timeoutMs);
+        Map<String, Object> response = rpc("tools/call", params, token,
+                requireRemaining(deadline));
         boolean isError = Boolean.TRUE.equals(response.get("isError"));
         Object resultValue = response.get("content");
         if (!(resultValue instanceof List)) {
@@ -148,6 +189,21 @@ public final class McpClient {
         if (!initialized) {
             initialize(token, timeoutMs);
         }
+    }
+
+    private static long deadlineAfter(long timeoutMs) {
+        return System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+    }
+
+    private static long remainingMs(long deadline) {
+        return TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+    }
+
+    private static long requireRemaining(long deadline) throws IOException {
+        long remaining = remainingMs(deadline);
+        if (remaining <= 0L) throw new IOException("MCP deadline reached");
+        return remaining;
     }
 
     private Map<String, Object> rpc(String method, Map<String, Object> params,
@@ -361,8 +417,23 @@ public final class McpClient {
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> copyMap(Object value) {
-        return new LinkedHashMap<>((Map<String, Object>) value);
+    private static Map<String, Object> sortedSchema(Object value) {
+        Map<String, Object> source = new LinkedHashMap<>((Map<String, Object>) value);
+        Map<String, Object> sorted = new LinkedHashMap<>();
+        for (String key : new TreeMap<>(source).keySet()) {
+            sorted.put(key, sortedSchemaValue(source.get(key)));
+        }
+        return sorted;
+    }
+
+    private static Object sortedSchemaValue(Object value) {
+        if (value instanceof Map) return sortedSchema(value);
+        if (value instanceof List) {
+            List<Object> copy = new ArrayList<>();
+            for (Object item : (List<?>) value) copy.add(sortedSchemaValue(item));
+            return copy;
+        }
+        return value;
     }
 
     private static String sanitize(String value) {

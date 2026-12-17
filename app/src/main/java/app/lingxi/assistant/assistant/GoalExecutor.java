@@ -9,7 +9,7 @@ import app.lingxi.assistant.screen.ScreenFacts;
 import app.lingxi.assistant.screen.ScreenSafety;
 import app.lingxi.assistant.util.Json;
 
-/** Runs at most four deterministic steps, including notice/result/episode confirmation. */
+/** Runs verified deterministic steps until the goal, a guard, or the shared deadline wins. */
 final class GoalExecutor {
     private static final long STEP_WAIT_MS = 450L;
     static final long MIN_STEP_REMAINING_MS = 4_000L + STEP_WAIT_MS + 1_800L;
@@ -54,7 +54,7 @@ final class GoalExecutor {
         int submitted = 0;
         int searchProbes = 0;
         long searchDeadline = 0L;
-        while (submitted < 4) {
+        while (true) {
             task.check();
             if (facts == null) return Result.handoff(submitted, "没有可核实的当前页面");
             VideoSkill.Decision decision = skill.next(goal, facts, task.notebook);
@@ -106,8 +106,7 @@ final class GoalExecutor {
                 }
                 return Result.handoff(submitted, decision.message);
             }
-            if (port.usedActions() >= TaskBudget.MAX_SCREEN_ACTIONS
-                    || port.remainingMs() <= MIN_STEP_REMAINING_MS) {
+            if (port.remainingMs() <= MIN_STEP_REMAINING_MS) {
                 return Result.review(submitted, "剩余时间不足，已停止后续操作", true);
             }
             if (loopGuard.beforeAction(decision.pageKey, decision.targetKey,
@@ -140,9 +139,11 @@ final class GoalExecutor {
                         Json.obj("node_id", String.valueOf(decision.nodeId)));
             }
             long marker = port.markBeforeAction();
+            task.beginSideEffect();
             try {
                 port.act(action);
-                task.submitted = true;
+                task.endSideEffect(true);
+                task.check();
                 submitted++;
                 // A new action invalidates earlier detail/fullscreen evidence until a
                 // post-action frame verifies it again, especially before the final review.
@@ -156,13 +157,17 @@ final class GoalExecutor {
                     task.notebook.recordMilestone(VideoSkill.MILESTONE_MATCHED);
                 }
             } catch (CancelToken.CancelledException | TaskSession.Expired cancelled) {
+                if (cancelled instanceof TaskSession.Expired) task.unknown();
+                task.endSideEffect(false);
                 throw cancelled;
             } catch (ScreenSafety.ScreenSafetyException | SecurityException blocked) {
+                task.endSideEffect(false);
                 task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.REJECTED);
                 return Result.blocked(submitted);
             } catch (RuntimeException uncertain) {
+                task.endSideEffect(false);
                 task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.UNKNOWN);
-                task.dispatchUnknown = true;
+                task.unknown();
                 return Result.unknown(submitted);
             } finally {
                 port.releaseFrame(false);
@@ -188,7 +193,9 @@ final class GoalExecutor {
                             // This activation is already dispatched and needs no further safe
                             // local action. Let the player finish loading after the assistant
                             // returns, but never describe that pending state as fullscreen.
-                            return Result.playbackPending(submitted);
+                            recordSettledEvidence(goal, settled);
+                            return Result.playbackPending(submitted,
+                                    "播放指令已发出，请稍等。");
                         }
                     } catch (CancelToken.CancelledException | TaskSession.Expired cancelled) {
                         throw cancelled;
@@ -212,14 +219,6 @@ final class GoalExecutor {
                         == VideoSkill.Decision.Kind.WAIT)) {
                     after = awaitDetail(goal, after);
                 }
-                    if (submitted >= 4 && "TAP_FIRST_EPISODE".equals(decision.actionType)
-                            && after != null) {
-                        // A fourth-step focus tap can precede player attachment, including a
-                        // short page with no usable labels. Never spend the shared fifth action
-                        // activating that episode again: wait without pixels for any verified
-                        // terminal player or the one safe TAP_PREVIEW continuation.
-                        after = awaitFirstPlayback(goal, after);
-                    }
             } catch (CancelToken.CancelledException | TaskSession.Expired cancelled) {
                 throw cancelled;
             } catch (ScreenSafety.ScreenSafetyException | SecurityException blocked) {
@@ -289,7 +288,6 @@ final class GoalExecutor {
             }
             facts = after;
         }
-        return Result.review(submitted, "已发送操作，等待最新画面复核", true);
     }
 
     /** A result activation may expose an empty DetailActivity before its player is attached. */
@@ -339,6 +337,14 @@ final class GoalExecutor {
         task.notebook.recordEvidence(evidence);
         task.notebook.recordPage(facts.pageKey());
         return Result.completed(submitted, OutcomePolicy.finalReply(task, ""));
+    }
+
+    private void recordSettledEvidence(GoalSpec goal, ScreenFacts facts) {
+        if (facts == null) return;
+        OutcomePolicy.Evidence evidence = skill.evidence(goal, facts);
+        task.evidence = evidence;
+        task.notebook.recordEvidence(evidence);
+        task.notebook.recordPage(facts.pageKey());
     }
 
     ScreenFacts awaitFirstPlayback(GoalSpec goal, ScreenFacts transitional) {
@@ -458,8 +464,8 @@ final class GoalExecutor {
             return new Result(Kind.COMPLETED, submitted, message, true);
         }
 
-        static Result playbackPending(int submitted) {
-            return new Result(Kind.PLAYBACK_PENDING, submitted, "播放指令已发出，请稍等。", true);
+        static Result playbackPending(int submitted, String message) {
+            return new Result(Kind.PLAYBACK_PENDING, submitted, message, true);
         }
 
         static Result handoff(int submitted, String message) {

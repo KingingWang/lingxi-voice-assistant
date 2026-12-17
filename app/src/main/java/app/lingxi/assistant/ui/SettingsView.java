@@ -138,8 +138,9 @@ public final class SettingsView extends ScrollView {
         screenEnabledBox.setFocusable(true);
         screenEnabledBox.setChecked(settings.isScreenEnabled());
         content.addView(screenEnabledBox, TvUi.fillMargin(context, 8));
-        content.addView(TvUi.text(context, "唤醒后可在识别期间预先截图。普通问答也会发送画面给所选模型。"
-                + "敏感页面或截图不可用时不发送画面，也不操作屏幕。试说、验证连接不发图。",
+        content.addView(TvUi.text(context, "唤醒后可在识别期间预先截图。除明确的纯天气、纯新闻短问答外，"
+                + "普通问答也会发送画面给所选模型。敏感页面或截图不可用时不发送画面，也不操作屏幕。"
+                + "试说、验证连接不发图。",
                 18f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 12));
         Button accessibilityButton = TvUi.button(context, "开启屏幕节点读取（无障碍）");
         accessibilityButton.setOnClickListener(v ->
@@ -214,7 +215,8 @@ public final class SettingsView extends ScrollView {
         content.addView(TvUi.text(context,
                 "每个扩展填写名称、HTTPS 地址和允许的工具名（逗号分隔）。允许列表为空时，"
                         + "该扩展的任何工具都不会执行。已保存的令牌不会显示；地址不变时保留，"
-                        + "修改地址后必须重新输入。",
+                        + "修改地址后必须重新输入。每个助手任务都会发现并固定已允许的工具定义，"
+                        + "但只有当前原话明确点名扩展或泛称“扩展/MCP”时才允许实际调用。",
                 16f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 8));
         for (int i = 0; i < MAX_MCP_ENDPOINTS; i++) {
             final int index = i;

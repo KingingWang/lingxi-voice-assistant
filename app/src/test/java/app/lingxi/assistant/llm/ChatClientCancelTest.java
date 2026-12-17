@@ -4,6 +4,7 @@ import app.lingxi.assistant.net.TinyHttpServer;
 
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -13,6 +14,79 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.Assert.assertTrue;
 
 public final class ChatClientCancelTest {
+    @Test public void finalErrorsAndTruncationNeverStartASecondHttpAttempt() throws Exception {
+        for (String scenario : new String[]{"429", "503", "truncated"}) {
+            AtomicInteger requests = new AtomicInteger();
+            try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+                requests.incrementAndGet();
+                if ("truncated".equals(scenario)) {
+                    response.beginStream(200, "text/event-stream");
+                    response.writeChunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":"
+                            + "[{\"index\":0,\"id\":\"partial\",\"type\":\"function\","
+                            + "\"function\":{\"name\":\"weather_query\",\"arguments\":\"{\"}}]}}]}\n\n");
+                    response.finishChunked();
+                } else {
+                    response.beginFixed(Integer.parseInt(scenario), "application/json", 0);
+                }
+            })) {
+                ChatClient.RequestSource source = new ChatClient.RequestSource() {
+                    @Override public ChatClient.Request prepare() {
+                        return new ChatClient.Request(Collections.emptyList(), Collections.emptyList());
+                    }
+                };
+                Throwable failure = null;
+                try {
+                    new ChatClient(server.baseUrl(), "").streamFinal(source, "ds-v4f",
+                            new CancelToken(), 1_000L);
+                } catch (Throwable error) {
+                    failure = error;
+                }
+                assertTrue(scenario + " must fail closed, got " + failure,
+                        failure instanceof IOException);
+                assertTrue(scenario + " finalization retried", requests.get() == 1);
+            }
+        }
+    }
+
+    @Test public void continuousFinalStreamStopsAtAbsoluteDeadlineWithoutRetry() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        CountDownLatch firstChunk = new CountDownLatch(1);
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            requests.incrementAndGet();
+            response.beginStream(200, "text/event-stream");
+            while (true) {
+                response.writeChunk("data: {\"choices\":[{\"delta\":{\"content\":\"段\"}}]}\n\n");
+                firstChunk.countDown();
+                try {
+                    Thread.sleep(10L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("test stream interrupted", interrupted);
+                }
+            }
+        })) {
+            ChatClient.RequestSource source = new ChatClient.RequestSource() {
+                @Override public ChatClient.Request prepare() {
+                    return new ChatClient.Request(Collections.emptyList(), Collections.emptyList());
+                }
+            };
+            long startedAt = System.nanoTime();
+            Throwable failure = null;
+            try {
+                new ChatClient(server.baseUrl(), "").streamFinal(source, "ds-v4f",
+                        new CancelToken(), 250L);
+            } catch (Throwable error) {
+                failure = error;
+            }
+            long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+            assertTrue("first chunk should arrive", firstChunk.getCount() == 0);
+            assertTrue("continuous output must hit the deadline, got " + failure,
+                    failure instanceof IOException);
+            assertTrue("deadline took " + elapsedMs + "ms", elapsedMs < 2_000L);
+            assertTrue("finalization must not retry", requests.get() == 1);
+        }
+    }
+
     @Test
     public void cancellationStopsHttpRetryBackoff() throws Exception {
         CountDownLatch firstResponseSent = new CountDownLatch(1);

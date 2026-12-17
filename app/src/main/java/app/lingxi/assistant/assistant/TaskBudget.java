@@ -4,14 +4,13 @@ import app.lingxi.assistant.screen.ScreenBudget;
 
 final class TaskBudget {
     static final long DURATION_MS = ScreenBudget.DURATION_MS;
-    static final long VIDEO_DURATION_MS = ScreenBudget.VIDEO_DURATION_MS;
-    static final int MAX_SCREEN_ACTIONS = ScreenBudget.MAX_ACTIONS;
-    static final int MAX_MCP_CALLS = 3;
+    static final long FINALIZATION_MS = 10_000L;
 
     private final ScreenBudget screen;
-    private int mcpCalls;
+    private final long startedAtMs;
 
     TaskBudget(long startedAtMs) {
+        this.startedAtMs = startedAtMs;
         screen = new ScreenBudget(startedAtMs);
     }
 
@@ -19,21 +18,25 @@ final class TaskBudget {
         return screen.remainingMs(nowMs);
     }
 
-    void extendForVideo() {
-        screen.extendForVideo();
+    long deadlineMs() {
+        return startedAtMs + DURATION_MS;
     }
 
-    boolean tryScreenAction(long nowMs) {
-        return screen.tryAction(nowMs);
+    long startedAtMs() {
+        return startedAtMs;
     }
+
+    long finalDeadlineMs() {
+        return deadlineMs() + FINALIZATION_MS;
+    }
+
+    boolean tryScreenAction(long nowMs) { return screen.tryAction(nowMs); }
 
     int usedActions() {
         return screen.usedActions();
     }
 
     boolean tryMcpCall(long nowMs) {
-        if (remainingMs(nowMs) <= 0L || mcpCalls >= MAX_MCP_CALLS) return false;
-        mcpCalls++;
-        return true;
+        return remainingMs(nowMs) > 0L;
     }
 }

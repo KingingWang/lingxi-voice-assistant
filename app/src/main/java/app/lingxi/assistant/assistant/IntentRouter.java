@@ -1,6 +1,11 @@
 package app.lingxi.assistant.assistant;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import app.lingxi.assistant.safety.CommandSafety;
 
@@ -15,6 +20,8 @@ import app.lingxi.assistant.safety.CommandSafety;
  * {@link CommandSafety} a second time.
  */
 final class IntentRouter {
+    enum FrameMode { OFF, TEXT_INFO, LATEST_FRAME }
+
     private IntentRouter() { }
 
     /** Read-only local intents. Matching is whole-utterance only; nothing here re-executes. */
@@ -75,9 +82,14 @@ final class IntentRouter {
     };
 
     private static final String[] NEWS_REQUEST_TERMS = {
-            "查", "最近", "最新", "今日", "今天", "播报", "念", "读", "告诉我", "有什么",
+            "查询一下", "查一下", "查询", "查查", "查", "看看", "看一下", "一下",
+            "最近", "最新", "今日", "今天", "播报", "念", "读", "告诉我", "有什么",
             "有哪些", "头条", "重要", "社会", "财经", "国际", "世界", "怎么", "如何",
-            "吗", "呢"
+            "吗", "呢", "怎么样"
+    };
+
+    private static final String[] SIMPLE_INFORMATION_SUFFIXES = {
+            "怎么样", "如何", "好吗", "好不好", "吗", "呢"
     };
 
     /** One explicit, locally detectable information request that can be prefetched. */
@@ -122,6 +134,15 @@ final class IntentRouter {
 
     private static final String TRAILING_PARTICLES = "吧啊呗呀";
 
+    /** Verbs that may be inherited by a later list item, e.g. “打开日历、时钟”. */
+    private static final String[] NATIVE_COMMAND_PREFIXES = {
+            "我想看电视剧", "我想看电影", "我要看电视剧", "我要看电影",
+            "我想听", "我要听", "想听", "要听", "我想看", "我要看", "想看", "要看",
+            "播放", "打开", "启动", "进入", "搜索", "查找", "找", "点歌", "切换到", "换到",
+            "返回", "退出", "暂停", "继续", "停止", "快进", "快退", "重播", "全屏",
+            "换台", "调台", "上一首", "下一首", "上一集", "下一集", "上一页", "下一页"
+    };
+
     /** True when the utterance asks for information instead of commanding the device. */
     static boolean isQuestion(String text) {
         return CommandSafety.isQuestion(text);
@@ -161,6 +182,123 @@ final class IntentRouter {
             return null;
         }
         return new InformationRequest(InformationRequest.Kind.NEWS, newsCategory(value));
+    }
+
+    /** Declaration visibility is independent from this per-task frame-upload strategy. */
+    static FrameMode frameMode(String text, boolean authorized) {
+        if (!authorized) return FrameMode.OFF;
+        return isSimpleInformation(text) ? FrameMode.TEXT_INFO : FrameMode.LATEST_FRAME;
+    }
+
+    /**
+     * Only a whole-utterance, directly answerable weather/news request may skip the frame.
+     * Prefetch classification remains broader; uncertain or implicit wording keeps pixels.
+     */
+    private static boolean isSimpleInformation(String text) {
+        InformationRequest information = informationRequest(text);
+        if (information == null) return false;
+        String core = stripPolite(CommandSafety.normalize(text));
+        if (information.kind == InformationRequest.Kind.WEATHER) {
+            core = removeTerms(core, WEATHER_LOCATION_NOISE);
+            core = core.replace("天气", "");
+        } else {
+            core = removeTerms(core, NEWS_REQUEST_TERMS);
+            core = core.replace("新闻", "").replace("头条", "");
+        }
+        core = removeTerms(core, SIMPLE_INFORMATION_SUFFIXES);
+        return core.replace("的", "").trim().isEmpty();
+    }
+
+    /** A compound utterance authorizes only native commands literally present in that utterance. */
+    static boolean allowsNativeSubcommand(String user, String command) {
+        if (user == null || command == null || !allowsNative(command)) return false;
+        if (CommandSafety.isUnrequestedVolumeChange(user, command)) return false;
+        String normalizedUser = CommandSafety.normalize(user);
+        String normalizedCommand = CommandSafety.normalize(command);
+        if (normalizedCommand.isEmpty()) return false;
+        if (containsAny(normalizedUser, NEGATION_TERMS)) return false;
+        if (normalizedUser.contains(normalizedCommand)) return true;
+        if (isVolumeCommand(normalizedCommand)
+                && !CommandSafety.isUnrequestedVolumeChange(user, command)) {
+            return true;
+        }
+
+        // Canonical media commands may add a category verb ("我想看电视剧西游记") while
+        // the user used a shorter form ("播放西游记"). The target itself must still be
+        // present in the current utterance; a model cannot substitute another app/title.
+        String core = stripCommandPrefix(stripPolite(normalizedCommand));
+        return !core.isEmpty() && normalizedUser.contains(core);
+    }
+
+    /**
+     * True when the current utterance still contains an explicit native sub-goal that has
+     * not been dispatched. This only decides whether a native hand-off may end the task;
+     * every later command still passes {@link #allowsNativeSubcommand(String, String)}.
+     */
+    static boolean hasOtherExplicitNativeGoal(String user, Collection<String> submitted) {
+        if (user == null || user.trim().isEmpty()) return false;
+        Set<String> completed = new LinkedHashSet<>();
+        if (submitted != null) {
+            for (String command : submitted) {
+                String normalized = CommandSafety.normalize(command);
+                if (!normalized.isEmpty()) completed.add(nativeCore(normalized));
+            }
+        }
+        String[] parts = user.split("(?:然后|接着|之后|并且|顺便|再|和|及|[,，、;；。！？!?])");
+        String inheritedPrefix = "";
+        List<String> candidates = new ArrayList<>();
+        for (String part : parts) {
+            String normalized = CommandSafety.normalize(part);
+            if (normalized.isEmpty()) continue;
+            String candidate = normalized;
+            if (!allowsNative(candidate) && !inheritedPrefix.isEmpty()) {
+                candidate = inheritedPrefix + candidate;
+            }
+            if (!allowsNative(candidate)) continue;
+            candidates.add(candidate);
+            inheritedPrefix = leadingNativePrefix(candidate);
+        }
+        for (String candidate : candidates) {
+            if (!completed.contains(nativeCore(candidate))) return true;
+        }
+        return false;
+    }
+
+    private static String nativeCore(String value) {
+        return stripCommandPrefix(stripPolite(value));
+    }
+
+    private static String leadingNativePrefix(String value) {
+        for (String prefix : NATIVE_COMMAND_PREFIXES) {
+            if (value.startsWith(prefix) && value.length() > prefix.length()) return prefix;
+        }
+        return "";
+    }
+
+    /** Seeing an MCP declaration never grants use; the current words must name extensions. */
+    static boolean allowsMcp(String user, String endpoint) {
+        return allowsMcp(user, endpoint, java.util.Collections.<String>emptyList());
+    }
+
+    /** A named endpoint restricts calls to that endpoint; a generic extension request may choose. */
+    static boolean allowsMcp(String user, String endpoint, Collection<String> configuredEndpoints) {
+        if (user == null) return false;
+        String normalized = CommandSafety.normalize(user);
+        boolean generic = normalized.contains("扩展") || normalized.contains("mcp");
+        String selected = endpoint == null ? "" : CommandSafety.normalize(endpoint);
+        if (!generic && (selected.isEmpty() || !normalized.contains(selected))) return false;
+        boolean named = false;
+        boolean selectedIsNamed = false;
+        if (configuredEndpoints != null) {
+            for (String configured : configuredEndpoints) {
+                String name = configured == null ? "" : CommandSafety.normalize(configured);
+                if (name.isEmpty() || !normalized.contains(name)) continue;
+                named = true;
+                if (name.equals(selected)) selectedIsNamed = true;
+            }
+        }
+        if (named) return selectedIsNamed;
+        return true;
     }
 
     /** True for standalone stop/cancel phrases such as "算了" or "请取消". */
@@ -357,6 +495,31 @@ final class IntentRouter {
         return result;
     }
 
+    private static String stripCommandPrefix(String value) {
+        String result = value == null ? "" : value;
+        String[] prefixes = {
+                "我想看电视剧", "我想看电影", "我要看电视剧", "我要看电影",
+                "我想听", "我要听", "想听", "要听", "我想看", "我要看", "想看", "要看",
+                "播放", "打开", "启动", "进入", "搜索", "查找", "找", "点歌", "切换到", "换到"
+        };
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (String prefix : prefixes) {
+                if (result.length() > prefix.length() && result.startsWith(prefix)) {
+                    result = result.substring(prefix.length());
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean isVolumeCommand(String value) {
+        return value.contains("音量") || value.contains("声音") || value.contains("静音");
+    }
+
     private static boolean containsAny(String value, String... needles) {
         for (String needle : needles) {
             if (value.contains(needle)) {
@@ -364,5 +527,13 @@ final class IntentRouter {
             }
         }
         return false;
+    }
+
+    private static String removeTerms(String value, String... terms) {
+        String result = value;
+        for (String term : terms) {
+            result = result.replace(term, "");
+        }
+        return result;
     }
 }

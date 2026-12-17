@@ -1,36 +1,22 @@
 package app.lingxi.assistant.screen;
 
-/**
- * Per-task screen action budget: at most 5 actions within 20 seconds after ASR completes.
- *
- * <p>Video that has already started keeps playing normally; the budget only limits further
- * automated interactions, so an elderly user is never trapped in a long agent loop.
- */
+/** One non-extensible 60-second execution window; action counts are diagnostics only. */
 public final class ScreenBudget {
-    public static final long DURATION_MS = 20_000L;
-    public static final long VIDEO_DURATION_MS = 40_000L;
-    public static final int MAX_ACTIONS = 5;
+    public static final long DURATION_MS = 60_000L;
 
-    private final long startedAtMs;
-    private volatile long durationMs = DURATION_MS;
+    private final long deadlineMs;
     private int actions;
 
     public ScreenBudget(long startedAtMs) {
-        this.startedAtMs = startedAtMs;
+        deadlineMs = startedAtMs + DURATION_MS;
     }
 
     public long remainingMs(long nowMs) {
-        return Math.max(0L, startedAtMs + durationMs - nowMs);
-    }
-
-    public void extendForVideo() {
-        durationMs = VIDEO_DURATION_MS;
+        return Math.max(0L, deadlineMs - nowMs);
     }
 
     public synchronized boolean tryAction(long nowMs) {
-        if (remainingMs(nowMs) <= 0L || actions >= MAX_ACTIONS) {
-            return false;
-        }
+        if (remainingMs(nowMs) <= 0L) return false;
         actions++;
         return true;
     }

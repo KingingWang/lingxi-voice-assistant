@@ -10,12 +10,18 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import app.lingxi.assistant.llm.CancelToken;
+import app.lingxi.assistant.screen.FrameCaptureException;
+import app.lingxi.assistant.screen.ScreenSafety;
 
 /** One generation's single-use ASR preview. All captures share one serial executor. */
 final class FrameSlot<T> {
+    interface Capture<T> {
+        T get(long timeoutMs);
+    }
+
     private final Executor executor;
     private final BooleanSupplier active;
-    private final Supplier<T> capture;
+    private final Capture<T> capture;
     private final BooleanSupplier fresh;
     private final Runnable clear;
     private FutureTask<Void> pending;
@@ -25,6 +31,11 @@ final class FrameSlot<T> {
 
     FrameSlot(Executor executor, BooleanSupplier active, Supplier<T> capture,
               BooleanSupplier fresh, Runnable clear) {
+        this(executor, active, timeout -> capture.get(), fresh, clear);
+    }
+
+    FrameSlot(Executor executor, BooleanSupplier active, Capture<T> capture,
+              BooleanSupplier fresh, Runnable clear) {
         this.executor = executor;
         this.active = active;
         this.capture = capture;
@@ -33,13 +44,17 @@ final class FrameSlot<T> {
     }
 
     synchronized void start() {
+        start(Long.MAX_VALUE);
+    }
+
+    private synchronized void start(long timeoutMs) {
         checkOwner();
         if (pending != null) return;
         long ticket = ++attempt;
         pending = new FutureTask<>(() -> {
             checkOwner();
             clear.run();
-            T result = capture.get();
+            T result = capture.get(timeoutMs);
             synchronized (FrameSlot.this) {
                 if (closed || ticket != attempt || !active.getAsBoolean()) {
                     clear.run();
@@ -63,7 +78,7 @@ final class FrameSlot<T> {
             if (hasFrame() && fresh.getAsBoolean()) return consume();
             discard();
         }
-        start();
+        start(timeoutMs);
         await(endNs, false);
         return consume();
     }
@@ -83,10 +98,25 @@ final class FrameSlot<T> {
             throw new CancelToken.CancelledException();
         } catch (TimeoutException e) {
             discard();
-            throw new IllegalStateException("screen deadline reached");
+            if (speculative) {
+                // An ASR preview is optional. Its timeout must not consume the requested
+                // frame's active capture path; take() will start one fresh capture below.
+                return;
+            }
+            throw FrameCaptureException.of(FrameCaptureException.Reason.CAPTURE_TIMEOUT,
+                    "screen capture timed out");
         } catch (ExecutionException e) {
             checkOwner();
             if (e.getCause() instanceof Error) throw (Error) e.getCause();
+            if (e.getCause() instanceof CancelToken.CancelledException
+                    || e.getCause() instanceof SecurityException
+                    || e.getCause() instanceof ScreenSafety.ScreenSafetyException) {
+                throw (RuntimeException) e.getCause();
+            }
+            if (e.getCause() instanceof FrameCaptureException
+                    && !((FrameCaptureException) e.getCause()).isRetryable()) {
+                throw (FrameCaptureException) e.getCause();
+            }
             if (!speculative && e.getCause() instanceof RuntimeException) {
                 // Only a failed ASR preview is optional. A requested frame must preserve
                 // revocation, sensitive-page and transition failures for the safety layer.
@@ -106,13 +136,19 @@ final class FrameSlot<T> {
         T result = frame;
         frame = null;
         pending = null;
-        if (result == null) throw new IllegalStateException("screen unavailable");
+        if (result == null) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.EMPTY_IMAGE,
+                    "screen capture returned no frame");
+        }
         return result;
     }
 
     private synchronized void checkOwner() {
         if (!active.getAsBoolean()) throw new CancelToken.CancelledException();
-        if (closed) throw new IllegalStateException("capture stopped");
+        if (closed) {
+            throw FrameCaptureException.of(FrameCaptureException.Reason.CLOSED,
+                    "capture stopped");
+        }
     }
 
     private synchronized void discard() {

@@ -2,7 +2,7 @@
 
 ## Source of truth
 
-Active · 2026-12-16 · Android TV。依据 [产品约束](README.md)、[启动页](app/src/main/java/app/lingxi/assistant/MainActivity.java)、[家人设置](app/src/main/java/app/lingxi/assistant/ui/SettingsView.java)、[电视图标](app/src/main/res/drawable/ic_banner.xml) 和 [主题](app/src/main/res/values/styles.xml)。没有目标盒子实拍，以下尺寸为设计起点。
+Active · 2026-12-17 · Android TV。依据 [产品约束](README.md)、[请求稳定性合同](docs/AI_REQUEST_STABILITY.md)、[启动页](app/src/main/java/app/lingxi/assistant/MainActivity.java)、[家人设置](app/src/main/java/app/lingxi/assistant/ui/SettingsView.java)、[电视图标](app/src/main/res/drawable/ic_banner.xml) 和 [主题](app/src/main/res/values/styles.xml)。没有目标盒子实拍，以下尺寸为设计起点。
 
 ## Brand
 
@@ -47,7 +47,9 @@ Active · 2026-12-16 · Android TV。依据 [产品约束](README.md)、[启动�
 
 缺权限时提供授权操作；模型未配置仍可基础控制。验证中禁止重复提交，失败保留可用配置，慢任务至多提示一次，新唤醒停止旧反馈。
 
-全程看图默认关闭，旧版按需授权不能代替新授权。开关与自检说明须明确：真实唤醒在识别期间可预采集，每次助手模型请求都尝试发送最新画面和可点击节点；敏感页面或截图失败时不提供屏幕操作。试说和连接测试不发送画面。
+全程看图默认关闭，旧版按需授权不能代替新授权。开关与自检说明须明确：真实唤醒在识别期间可预采集；除明确的纯天气、纯新闻短问答外，每次助手模型请求都尝试发送最新画面和可点击节点。成功时图片位于请求消息最后且不累计；敏感页面或截图失败时不提供屏幕操作。试说和连接测试不发送画面。
+
+一次助手任务使用固定工具目录和 60 秒执行窗口。完成立即结束；到点只追加固定收尾提示并发送一次最多 10 秒的总结请求，工具声明不变。再次唤醒立即取消旧任务，迟到响应、迟到工具回调和迟到截图都不能产生操作、播报或历史写入。
 
 ## Content voice
 
@@ -55,7 +57,7 @@ Active · 2026-12-16 · Android TV。依据 [产品约束](README.md)、[启动�
 
 ## Implementation constraints
 
-Java 8、系统 View、Android 9 目标盒。自检不发送个人数据或触发设备控制。变更须经过 JVM、lint 和构建检查。
+Java 8、系统 View、Android 9 目标盒。自检不发送个人数据或触发设备控制。变更须经过 JVM、lint 和构建检查。生产日志只允许记录预定义计数、耗时和原因码，不记录用户原话、模型正文、截图、节点、工具参数、MCP 返回、地址、令牌或错误正文。
 部署验收必须确认系统已建立真实无障碍连接；授权字符串或应用服务进程存在不等于可以截图和操作。
 
 ## Open questions
