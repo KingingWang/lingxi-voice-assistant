@@ -738,8 +738,12 @@ final class TaskRunner {
                 task.check();
                 homeRetryChecked = true;
                 outcomeMarker = port.markBeforeAction();
-                String failure = sendOnce(task.search);
+                String failure = sendOnce(task.search, false, true);
                 if (!failure.isEmpty()) throw new NativeSearchRetryException(failure);
+                if (task.lastNativeSearchDuplicate) {
+                    port.trace("home_retry_suppressed reason=already_pending");
+                    return false;
+                }
                 port.progress(FeedbackEvent.Type.WAIT_SCREEN, "");
                 port.awaitOutcome(outcomeMarker, 3000L, true);
                 task.check();
@@ -747,6 +751,9 @@ final class TaskRunner {
                 return true;
             }
             VideoSkill.Decision decision = videoSkill.next(task.goal, current, task.notebook);
+            if (videoSkill.hasSearchEvidence(current)) {
+                task.nativeSearches.observe(task.search);
+            }
             if (canStartGoal(decision) || decision.kind == VideoSkill.Decision.Kind.COMPLETED
                     || decision.kind == VideoSkill.Decision.Kind.REVIEW) {
                 if (probed) port.releaseFrame(false);
@@ -812,8 +819,14 @@ final class TaskRunner {
             }
             boolean visualGoal = mode.offersVideoGoal() && task.goal != null && task.visual;
             if (visualGoal) text = task.goal.nativeCommand();
-            boolean observe = visualGoal
-                    || Boolean.TRUE.equals(call.getArguments().get("observe_after"));
+            // Sharjeck has no execution-result callback. Music, app launch, volume and other
+            // native commands must finish here and let Sharjeck own their visible/spoken result.
+            // A model occasionally marks those commands observe_after=true despite the schema;
+            // never turn that hint into extra model turns and a spurious "unconfirmed" receipt.
+            // Baseline retains its existing canonical-video observation path.
+            boolean canonicalVideoSearch = GoalSpec.fromNativeSearch(text, user) != null;
+            boolean observe = visualGoal || canonicalVideoSearch
+                    && Boolean.TRUE.equals(call.getArguments().get("observe_after"));
             if (!IntentRouter.allowsNative(text)) return reject("not_allowed", "我不能这样操作。");
             if (observe && !task.visual) return reject("visual_disabled", "看图功能暂时不可用。");
             if (task.nativeCalls > 0 && (!observe || !task.search.equals(text) || single)) {
@@ -825,9 +838,13 @@ final class TaskRunner {
             }
             outcomeMarker = port.markBeforeAction();
             guardedWait = observe && mode.guardsActions();
-            String result = sendOnce(text);
+            boolean homeRetry = task.nativeCalls > 0 && task.search.equals(text);
+            String result = sendOnce(text, false, homeRetry);
             if (!result.isEmpty()) return result;
-            if (!observe) return null;
+            if (!observe) {
+                port.trace("native_handoff owner=sharjeck");
+                return null;
+            }
             task.search = text;
             task.review = true;
             task.reviewAnnounced = false;
@@ -1027,6 +1044,10 @@ final class TaskRunner {
     }
 
     private String sendOnce(String command, boolean visualTask) {
+        return sendOnce(command, visualTask, false);
+    }
+
+    private String sendOnce(String command, boolean visualTask, boolean homeRetry) {
         boolean operaLaunch = opera && task.nativeCalls == 0
                 && ContentRouting.isOperaAppLaunchOnly(command);
         if ((opera && !operaLaunch) || command.length() > 400 || CommandSafety.isBlocked(command)
@@ -1036,18 +1057,38 @@ final class TaskRunner {
             return reject("blocked_native", "这个操作我不能执行。");
         }
         task.check();
+        task.lastNativeSearchDuplicate = false;
+        NativeSearchGate.Phase searchPhase = homeRetry
+                ? NativeSearchGate.Phase.HOME_RETRY : NativeSearchGate.Phase.INITIAL;
+        boolean videoSearch = NativeSearchGate.isVideoSearch(command);
+        NativeSearchGate.Decision searchDecision = videoSearch
+                ? task.nativeSearches.authorize(command, task.generation, searchPhase)
+                : NativeSearchGate.Decision.SEND;
+        if (searchDecision == NativeSearchGate.Decision.ALREADY_PENDING) {
+            task.lastNativeSearchDuplicate = true;
+            task.nativeCalls++;
+            task.submitted = true;
+            task.result(Effect.SENT, "相同影视搜索已在处理，未重复发送，结果未核实。");
+            port.trace("native_search_suppressed phase=" + searchPhase.name());
+            return "";
+        }
         task.effect = Effect.UNKNOWN;
         task.nativeCalls++;
         boolean delivered;
         try {
             delivered = visualTask ? port.sendForVisualTask(command) : port.send(command);
         } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
+            if (videoSearch) task.nativeSearches.abort(command, task.generation, searchPhase);
             throw stopped;
         } catch (RuntimeException uncertain) {
+            // Delivery is unknown after an interrupted dispatch. Retain the reservation so
+            // this wake and every later wake fail closed instead of risking a duplicate.
+            if (videoSearch) task.nativeSearches.unknown(command, task.generation, searchPhase);
             if (mode.guardsActions()) task.dispatchUnknown = true;
             throw uncertain;
         }
         if (!delivered) {
+            if (videoSearch) task.nativeSearches.abort(command, task.generation, searchPhase);
             task.outcome = FeedbackEvent.Type.FAILED;
             task.effect = Effect.REJECTED;
             return "指令没有发出，请检查语音服务。";
@@ -1068,8 +1109,9 @@ final class TaskRunner {
         // Keep the sole canonical retry inside this local tool call instead of spending two
         // more model turns rediscovering deterministic state. Native and task budgets stay put.
         outcomeMarker = port.markBeforeAction();
-        String failure = sendOnce(task.search);
+        String failure = sendOnce(task.search, false, true);
         if (!failure.isEmpty()) return failure;
+        if (task.lastNativeSearchDuplicate) return "";
         task.noticeSearchPending = false;
         task.review = true;
         task.reviewAnnounced = false;

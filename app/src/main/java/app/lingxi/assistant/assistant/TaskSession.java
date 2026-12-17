@@ -20,6 +20,7 @@ final class TaskSession {
     final LongSupplier clock;
     final LoopMode loopMode;
     final TaskNotebook notebook;
+    final NativeSearchGate nativeSearches;
     volatile TaskBudget budget;
     Future<?> worker, timeout, reminder;
     volatile Effect effect = Effect.NONE;
@@ -33,6 +34,7 @@ final class TaskSession {
     boolean noticeSearchPending;
     boolean reviewOnly;
     boolean dispatchUnknown;
+    boolean lastNativeSearchDuplicate;
     GoalSpec goal;
     OutcomePolicy.Evidence evidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
     FeedbackEvent.Type outcome;
@@ -42,16 +44,28 @@ final class TaskSession {
     private String toolSummary = "";
 
     TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock) {
-        this(generation, settings, clock, LoopMode.parse(BuildConfig.LOOP_MODE));
+        this(generation, settings, clock, LoopMode.parse(BuildConfig.LOOP_MODE),
+                new NativeSearchGate(clock));
+    }
+
+    TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock,
+                NativeSearchGate nativeSearches) {
+        this(generation, settings, clock, LoopMode.parse(BuildConfig.LOOP_MODE), nativeSearches);
     }
 
     TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock, LoopMode mode) {
+        this(generation, settings, clock, mode, new NativeSearchGate(clock));
+    }
+
+    TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock, LoopMode mode,
+                NativeSearchGate nativeSearches) {
         this.generation = generation;
         this.settings = settings;
         this.visual = settings.screenEnabled;
         this.clock = clock;
         this.loopMode = mode == null ? LoopMode.BASELINE : mode;
         this.notebook = new TaskNotebook(generation);
+        this.nativeSearches = nativeSearches == null ? new NativeSearchGate(clock) : nativeSearches;
     }
 
     long remaining() {

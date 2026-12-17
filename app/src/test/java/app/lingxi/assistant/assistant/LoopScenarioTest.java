@@ -135,9 +135,18 @@ public final class LoopScenarioTest {
         long nextActionNow;
 
         Device(LoopMode mode, List<ScreenFacts> frames, ChatResponse... responses) {
-            task = new TaskSession(1L, new AppSettings.Snapshot(Json.obj(
+            this(1L, null, mode, frames, responses);
+        }
+
+        Device(long generation, NativeSearchGate nativeSearches, LoopMode mode,
+               List<ScreenFacts> frames, ChatResponse... responses) {
+            task = nativeSearches == null
+                    ? new TaskSession(generation, new AppSettings.Snapshot(Json.obj(
                     "api_base_url", "https://example.org", "api_key", "test",
-                    "screen_all_requests", true)), () -> now, mode);
+                    "screen_all_requests", true)), () -> now, mode)
+                    : new TaskSession(generation, new AppSettings.Snapshot(Json.obj(
+                    "api_base_url", "https://example.org", "api_key", "test",
+                    "screen_all_requests", true)), () -> now, mode, nativeSearches);
             task.budget = new TaskBudget(0);
             this.frames = frames;
             this.responses = new ArrayDeque<>(Arrays.asList(responses));
@@ -301,6 +310,34 @@ public final class LoopScenarioTest {
         assertEquals(2, video.usedActions());
         assertTrue(video.task.notebook.hasMilestone(VideoSkill.MILESTONE_FULLSCREEN));
         assertTrue(video.task.notebook.hasMilestone(VideoSkill.MILESTONE_PLAYBACK));
+    }
+
+    @Test public void nonVideoNativeCommandsIgnoreAccidentalObservationAndFinishSilently() {
+        Device music = new Device(LoopMode.VIDEO, Collections.singletonList(launcherFacts()),
+                call("sharjeck_execute", "text", "我想听刀郎的西海情歌", "observe_after", true),
+                answer("指令已发出，没能确认结果。"));
+        music.utterance = "我想听刀郎的西海情歌";
+        music.deterministicOuterRules = true;
+
+        assertEquals("", music.run());
+        assertEquals(Collections.singletonList("我想听刀郎的西海情歌"), music.sent);
+        assertEquals(1, music.asks);
+        assertEquals(1, music.task.nativeCalls);
+        assertEquals(0, music.waits);
+        assertFalse(music.task.review);
+        assertTrue(music.traces.contains("native_handoff owner=sharjeck"));
+
+        Device app = new Device(LoopMode.VIDEO, Collections.singletonList(launcherFacts()),
+                call("sharjeck_execute", "text", "打开文件管理", "observe_after", true),
+                answer("指令已发出，没能确认结果。"));
+        app.utterance = "打开文件管理";
+        app.deterministicOuterRules = true;
+
+        assertEquals("", app.run());
+        assertEquals(Collections.singletonList("打开文件管理"), app.sent);
+        assertEquals(1, app.asks);
+        assertEquals(0, app.waits);
+        assertFalse(app.task.review);
     }
 
     @Test public void explicitVideoGoalCannotEndBeforeItsCanonicalNativeSearch() {
@@ -1241,6 +1278,39 @@ public final class LoopScenarioTest {
                 call("sharjeck_execute", "text", "我想看电视剧红楼梦", "observe_after", true));
         assertEquals("已停止重复操作。", changed.run());
         assertEquals(1, changed.sendAttempts);
+    }
+
+    @Test public void repeatedWakesCannotQueueDuplicateVideoSearches() {
+        NativeSearchGate shared = new NativeSearchGate(() -> 0L);
+        List<ScreenFacts> home = Arrays.asList(
+                facts(node(1, "影视首页", "")), facts(node(1, "影视首页", "")),
+                facts(node(1, "影视首页", "")));
+        Device first = new Device(1L, shared, LoopMode.VIDEO, home,
+                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
+                answer("第一轮结束"));
+        first.retryPreparationsOnAsk = 2;
+        assertEquals("第一轮结束", first.run());
+        assertEquals(2, first.sendAttempts);
+
+        Device second = new Device(2L, shared, LoopMode.VIDEO, home,
+                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
+                answer("第二轮结束"));
+        second.retryPreparationsOnAsk = 2;
+        assertEquals("第二轮结束", second.run());
+        Device third = new Device(3L, shared, LoopMode.VIDEO, home,
+                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
+                answer("第三轮结束"));
+        third.retryPreparationsOnAsk = 2;
+        assertEquals("第三轮结束", third.run());
+
+        assertEquals(0, second.sendAttempts);
+        assertEquals(0, third.sendAttempts);
+        assertEquals(2, first.task.nativeCalls);
+        assertEquals(2, second.task.nativeCalls);
+        assertEquals(2, third.task.nativeCalls);
+        assertTrue(second.traces.contains("native_search_suppressed phase=INITIAL"));
+        assertTrue(second.traces.contains("native_search_suppressed phase=HOME_RETRY"));
+        assertTrue(third.traces.contains("native_search_suppressed phase=INITIAL"));
     }
 
     @Test public void oneNoProgressStepIsSettledOnlyOnce() {

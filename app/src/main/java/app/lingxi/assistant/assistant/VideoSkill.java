@@ -43,6 +43,15 @@ final class VideoSkill {
                 && !profile.isVerifiedFullscreen(facts);
     }
 
+    /** Only a search/result/detail/player page proves that the native search was consumed. */
+    boolean hasSearchEvidence(ScreenFacts facts) {
+        if (profile == null || facts == null || !facts.isCoverageComplete()
+                || !profile.supports(facts.packageName()) || profile.isVerifiedHomePage(facts)) {
+            return false;
+        }
+        return profile.isSearchPending(facts) || profile.isVerifiedResultsPage(facts);
+    }
+
     Decision next(GoalSpec goal, ScreenFacts facts, TaskNotebook notebook) {
         if (goal == null || facts == null || notebook == null || profile == null) {
             return Decision.handoff("missing context");

@@ -52,6 +52,7 @@ public final class AssistantController {
     private final Context context;
     private final AppSettings settings;
     private final SharjeckClient nativeClient;
+    private final NativeSearchGate nativeSearches = new NativeSearchGate(SystemClock::elapsedRealtime);
     private final RecentConversation history = new RecentConversation();
     private final RemoteTools tools = new RemoteTools();
     private final InformationServices information;
@@ -88,7 +89,8 @@ public final class AssistantController {
         if (closed) return gate.current();
         long generation = gate.begin();
         if (current != null) terminate(true);
-        current = new TaskSession(generation, settings.snapshot(), SystemClock::elapsedRealtime);
+        current = new TaskSession(generation, settings.snapshot(), SystemClock::elapsedRealtime,
+                nativeSearches);
         nativeClient.stopSpeech();
         return generation;
     }
@@ -191,6 +193,7 @@ public final class AssistantController {
         if (current.timeout != null) current.timeout.cancel(false);
         if (current.reminder != null) current.reminder.cancel(false);
         current.token.cancel();
+        current.nativeSearches.cancel(current.generation);
         if (interrupt && current.worker != null) current.worker.cancel(true);
         if (port != null) port.closeScreen();
         port = null;
