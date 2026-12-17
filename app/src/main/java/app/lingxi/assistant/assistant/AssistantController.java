@@ -265,7 +265,8 @@ public final class AssistantController {
 
     private synchronized void remind(TaskSession task) {
         if (current == task && task.remaining() > 0 && task.effect == TaskSession.Effect.NONE) {
-            nativeClient.speak("正在处理，请稍等。");
+            // Sharjeck has one media player: a late progress prompt can interrupt the final
+            // answer and crash its playback path. Progress stays visual as documented.
             feedback.emit(task.generation, FeedbackEvent.Type.SLOW, "");
         }
     }
