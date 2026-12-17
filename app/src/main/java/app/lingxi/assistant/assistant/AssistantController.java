@@ -44,6 +44,8 @@ public final class AssistantController {
     }
 
     private static final String TAG = "LingxiController";
+    /** ASR preview has its own short budget; the command's 60-second window has not started. */
+    private static final long PREVIEW_CAPTURE_BUDGET_MS = 6_000L;
     private final TaskGate gate = new TaskGate();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService finalizer = Executors.newSingleThreadExecutor();
@@ -366,7 +368,10 @@ public final class AssistantController {
         }
 
         private long remainingIo() {
-            return finalIo ? task.finalRemaining() : task.remaining();
+            if (finalIo) return task.finalRemaining();
+            // A null budget is the ASR prefetch phase, not an expired command. Once final
+            // text arrives, handleText() replaces this with the normal shared task deadline.
+            return task.budget == null ? PREVIEW_CAPTURE_BUDGET_MS : task.remaining();
         }
 
         private void checkIo() {

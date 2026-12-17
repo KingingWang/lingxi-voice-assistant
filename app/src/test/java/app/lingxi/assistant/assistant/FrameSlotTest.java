@@ -73,6 +73,48 @@ public class FrameSlotTest {
         assertEquals(2, slot.take(100).intValue());
     }
 
+    @Test public void deadlineFailedPreviewRetriesWithFreshTaskBudget() {
+        AtomicInteger captures = new AtomicInteger();
+        FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true, () -> {
+            if (captures.incrementAndGet() == 1) {
+                throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
+                        "preview budget is not the task budget");
+            }
+            return 2;
+        }, () -> true, () -> { });
+
+        slot.start();
+        assertEquals(2, slot.take(100).intValue());
+        assertEquals(2, captures.get());
+    }
+
+    @Test public void nonDeadlinePreviewFailureStillFailsClosed() {
+        AtomicInteger captures = new AtomicInteger();
+        FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true, () -> {
+            captures.incrementAndGet();
+            throw FrameCaptureException.of(FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
+                    "accessibility revoked");
+        }, () -> true, () -> { });
+
+        slot.start();
+        FrameCaptureException failure = assertThrows(FrameCaptureException.class,
+                () -> slot.take(100));
+        assertEquals(FrameCaptureException.Reason.ACCESSIBILITY_DISABLED, failure.getReason());
+        assertEquals(1, captures.get());
+    }
+
+    @Test public void securityFailureDuringPreviewIsNeverRetried() {
+        AtomicInteger captures = new AtomicInteger();
+        FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true, () -> {
+            captures.incrementAndGet();
+            throw new SecurityException("revoked");
+        }, () -> true, () -> { });
+
+        slot.start();
+        assertThrows(SecurityException.class, () -> slot.take(100));
+        assertEquals(1, captures.get());
+    }
+
     @Test public void directCaptureFailureIsNotMisreportedAsAnEmptyFrame() {
         FrameSlot<Integer> slot = new FrameSlot<>(Runnable::run, () -> true, () -> {
             throw new SecurityException("revoked");

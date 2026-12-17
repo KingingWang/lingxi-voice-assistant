@@ -113,9 +113,13 @@ final class FrameSlot<T> {
                     || e.getCause() instanceof ScreenSafety.ScreenSafetyException) {
                 throw (RuntimeException) e.getCause();
             }
-            if (e.getCause() instanceof FrameCaptureException
-                    && !((FrameCaptureException) e.getCause()).isRetryable()) {
-                throw (FrameCaptureException) e.getCause();
+            if (e.getCause() instanceof FrameCaptureException) {
+                FrameCaptureException failure = (FrameCaptureException) e.getCause();
+                // The optional ASR preview uses a different, shorter budget. Its deadline
+                // must not poison the first real capture after the command budget starts.
+                boolean expiredPreview = speculative
+                        && failure.getReason() == FrameCaptureException.Reason.DEADLINE_REACHED;
+                if (!failure.isRetryable() && !expiredPreview) throw failure;
             }
             if (!speculative && e.getCause() instanceof RuntimeException) {
                 // Only a failed ASR preview is optional. A requested frame must preserve
