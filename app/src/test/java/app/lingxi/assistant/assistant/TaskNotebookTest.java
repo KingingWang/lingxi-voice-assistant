@@ -29,7 +29,7 @@ public final class TaskNotebookTest {
         assertTrue(notebook.isAbabTrap());
         assertEquals(TaskNotebook.Gate.REVIEW_ONLY,
                 notebook.beforeAction("p1", "another-target", "TAP_RESULT"));
-        notebook.recordMilestone(VideoSkill.MILESTONE_MATCHED);
+        notebook.recordMilestone("target_matched");
         assertFalse(notebook.isAbabTrap());
     }
 
@@ -41,7 +41,7 @@ public final class TaskNotebookTest {
         assertTrue(notebook.hasConsecutiveNoProgress());
         assertEquals(TaskNotebook.Gate.REVIEW_ONLY,
                 notebook.beforeAction("page", "target", "TAP_RESULT"));
-        notebook.recordMilestone(VideoSkill.MILESTONE_DETAIL);
+        notebook.recordMilestone("detail_confirmed");
         assertFalse(notebook.hasConsecutiveNoProgress());
     }
 

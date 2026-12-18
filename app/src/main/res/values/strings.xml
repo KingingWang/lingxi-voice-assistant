@@ -1,6 +1,13 @@
 <resources>
     <string name="app_name">灵犀 AI 助手</string>
     <string name="notification_channel">灵犀语音服务</string>
+    <string name="skill_note">只列出已安装应用的使用手册。开启后，助手可按需阅读；允许看图时，还会为当前应用预读手册。查看手册不会操作应用。请在页面底部保存配置，下次唤醒生效。</string>
+    <string name="skill_empty">未检测到已适配的应用技能。</string>
+    <string name="skill_enabled">已启用</string>
+    <string name="skill_disabled">已关闭，助手不会读取这本手册</string>
+    <string name="skill_view_manual">查看手册</string>
+    <string name="skill_manual_close">关闭</string>
+    <string name="skill_manual_title">%1$s 手册</string>
     <string name="feedback_size_format">字幕大小：%1$s</string>
     <string name="feedback_position_format">字幕位置：%1$s</string>
     <string name="feedback_duration_format">阅读时间：%1$s</string>

@@ -209,8 +209,8 @@ final class IntentRouter {
         return core.replace("的", "").trim().isEmpty();
     }
 
-    /** A compound utterance authorizes only native commands literally present in that utterance. */
-    static boolean allowsNativeSubcommand(String user, String command) {
+    /** Require a user-authorized target, including when the model infers a playback app. */
+    static boolean allowsNativeSubcommand(String user, String command, boolean visual) {
         if (user == null || command == null || !allowsNative(command)) return false;
         if (CommandSafety.isUnrequestedVolumeChange(user, command)) return false;
         String normalizedUser = CommandSafety.normalize(user);
@@ -218,6 +218,11 @@ final class IntentRouter {
         if (normalizedCommand.isEmpty()) return false;
         if (containsAny(normalizedUser, NEGATION_TERMS)) return false;
         if (normalizedUser.contains(normalizedCommand)) return true;
+        // An implicit app launch for opera playback requires visual follow-up. A manual
+        // or a mere mention of a genre does not authorize launching an application.
+        if (visual && ContentRouting.isOperaAppLaunchOnly(command)
+                && ContentRouting.isOperaRequest(user)
+                && normalizedUser.matches(".*(听|看|放|播|找|搜|来一段).*")) return true;
         if (isVolumeCommand(normalizedCommand)
                 && !CommandSafety.isUnrequestedVolumeChange(user, command)) {
             return true;
@@ -233,7 +238,7 @@ final class IntentRouter {
     /**
      * True when the current utterance still contains an explicit native sub-goal that has
      * not been dispatched. This only decides whether a native hand-off may end the task;
-     * every later command still passes {@link #allowsNativeSubcommand(String, String)}.
+     * every later command still passes {@link #allowsNativeSubcommand(String, String, boolean)}.
      */
     static boolean hasOtherExplicitNativeGoal(String user, Collection<String> submitted) {
         if (user == null || user.trim().isEmpty()) return false;

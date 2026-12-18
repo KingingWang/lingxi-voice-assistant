@@ -6,7 +6,9 @@ import android.content.SharedPreferences;
 import java.net.URI;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import app.lingxi.assistant.feedback.FeedbackSettings;
@@ -28,12 +30,16 @@ public final class AppSettings {
     // The legacy opt-in covered only selected tasks, not pre-capture and every model request.
     private static final String KEY_SCREEN = "screen_all_requests";
     private static final String KEY_FAVORITES = "favorites";
+    // Manuals default on, independent of screen permission and application version.
+    private static final String SKILL_PREFIX = "skill_";
+    private static final String SKILL_SUFFIX = "_enabled";
 
     /** Capture all settings together at wake time, before any recognition/network delay. */
     public static final class Snapshot {
         public final String url, key, model, mcp, scope;
         public final boolean screenEnabled;
         public final Map<String, String> favorites;
+        private final Set<String> disabledSkills;
 
         public Snapshot(Map<String, ?> data) {
             url = value(data, KEY_BASE_URL, DEFAULT_BASE_URL);
@@ -42,6 +48,15 @@ public final class AppSettings {
             mcp = value(data, KEY_MCP, "");
             scope = value(data, KEY_SCOPE, "");
             screenEnabled = Boolean.TRUE.equals(data.get(KEY_SCREEN));
+            Set<String> disabled = new LinkedHashSet<>();
+            for (String name : data.keySet()) {
+                if (name != null && name.length() > SKILL_PREFIX.length() + SKILL_SUFFIX.length()
+                        && name.startsWith(SKILL_PREFIX) && name.endsWith(SKILL_SUFFIX)
+                        && Boolean.FALSE.equals(data.get(name))) {
+                    disabled.add(name.substring(SKILL_PREFIX.length(), name.length() - SKILL_SUFFIX.length()));
+                }
+            }
+            disabledSkills = Collections.unmodifiableSet(disabled);
             Map<String, String> entries = new LinkedHashMap<>();
             try {
                 for (Map.Entry<String, Object> item : Json.parseObject(
@@ -54,6 +69,11 @@ public final class AppSettings {
                 entries.clear();
             }
             favorites = Collections.unmodifiableMap(entries);
+        }
+
+        /** A registered skill is enabled unless the family explicitly turned it off. */
+        public boolean skillEnabled(String id) {
+            return !disabledSkills.contains(skillId(id));
         }
 
         public boolean configured() {
@@ -107,6 +127,32 @@ public final class AppSettings {
         return preferences.getBoolean(KEY_SCREEN, false);
     }
 
+    public boolean isSkillEnabled(String id) {
+        return preferences.getBoolean(skillKey(id), true);
+    }
+
+    /**
+     * Settings key for a skill id. The catalog id and the protocol capability id (for example
+     * "video" and "video.play") resolve to the same legacy key skill_video_enabled.
+     */
+    public static String skillId(String id) {
+        if (id == null) return "";
+        int dot = id.indexOf('.');
+        return dot < 0 ? id : id.substring(0, dot);
+    }
+
+    private static String skillKey(String id) {
+        return SKILL_PREFIX + skillId(id) + SKILL_SUFFIX;
+    }
+
+    /**
+     * A live skill-toggle change invalidates a running task exactly like other configuration
+     * changes; the task captured its skill authorization at wake and must not keep using it.
+     */
+    public static boolean skillsUnchanged(Snapshot owner, Snapshot live) {
+        return owner.disabledSkills.equals(live.disabledSkills);
+    }
+
     public boolean mayShareScreen(Snapshot owner) {
         Map<String, ?> live = preferences.getAll();
         return owner.screenEnabled && Boolean.TRUE.equals(live.get(KEY_SCREEN))
@@ -145,11 +191,12 @@ public final class AppSettings {
     }
 
     public boolean save(String baseUrl, String apiKey, String model, String mcpJson,
-                        boolean screenEnabled, Map<String, String> favorites) {
+                        boolean screenEnabled, Map<String, Boolean> skillToggles,
+                        Map<String, String> favorites) {
         if (!validationError(baseUrl, apiKey, model, mcpJson, favorites).isEmpty()) return false;
         Snapshot old = snapshot();
         boolean changed = !old.url.equals(baseUrl.trim()) || !old.key.equals(apiKey.trim());
-        return preferences.edit()
+        SharedPreferences.Editor editor = preferences.edit()
                 .putString(KEY_BASE_URL, baseUrl.trim())
                 .putString(KEY_API_KEY, apiKey.trim())
                 .putString(KEY_MODEL, model.trim())
@@ -157,8 +204,16 @@ public final class AppSettings {
                 .putBoolean(KEY_SCREEN, screenEnabled)
                 .remove("screen_enabled")
                 .putString(KEY_FAVORITES, Json.write(favorites))
-                .putString(KEY_SCOPE, changed ? UUID.randomUUID().toString() : old.scope)
-                .commit();
+                .putString(KEY_SCOPE, changed ? UUID.randomUUID().toString() : old.scope);
+        // Skill toggles persist independently: they never rotate memory scope or credentials.
+        if (skillToggles != null) {
+            for (Map.Entry<String, Boolean> toggle : skillToggles.entrySet()) {
+                if (toggle.getKey() != null && toggle.getValue() != null) {
+                    editor.putBoolean(skillKey(toggle.getKey()), toggle.getValue());
+                }
+            }
+        }
+        return editor.commit();
     }
 
     public static String validationError(String baseUrl, String apiKey, String model, String mcpJson,

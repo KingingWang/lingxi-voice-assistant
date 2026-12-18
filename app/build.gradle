@@ -7,9 +7,9 @@ android {
     compileSdk 35
     buildToolsVersion '35.0.0'
 
-    def loopMode = (findProperty('LINGXI_LOOP_MODE') ?: 'BASELINE').toString().toUpperCase()
-    if (!['BASELINE', 'SHADOW', 'GUARDED', 'VIDEO'].contains(loopMode)) {
-        throw new GradleException('LINGXI_LOOP_MODE must be BASELINE, SHADOW, GUARDED or VIDEO')
+    def loopMode = (findProperty('LINGXI_LOOP_MODE') ?: 'GUARDED').toString().toUpperCase()
+    if (!['BASELINE', 'SHADOW', 'GUARDED'].contains(loopMode)) {
+        throw new GradleException('LINGXI_LOOP_MODE must be BASELINE, SHADOW or GUARDED; omit it for the standard engine')
     }
 
     defaultConfig {

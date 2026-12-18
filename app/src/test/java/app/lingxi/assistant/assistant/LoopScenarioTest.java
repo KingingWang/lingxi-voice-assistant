@@ -8,10 +8,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import app.lingxi.assistant.config.AppSettings;
+import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.llm.ChatResponse;
 import app.lingxi.assistant.llm.ToolCall;
@@ -20,10 +22,12 @@ import app.lingxi.assistant.mcp.McpTool;
 import app.lingxi.assistant.screen.FrameCaptureException;
 import app.lingxi.assistant.screen.NodeIndex;
 import app.lingxi.assistant.screen.ScreenFacts;
+import app.lingxi.assistant.skills.SkillCatalog;
 import app.lingxi.assistant.util.Json;
 
 import static org.junit.Assert.*;
 
+/** Model-directed replays after retiring application-specific Java automation. */
 public final class LoopScenarioTest {
     private static final String USER = "帮我找电视剧《西游记》，全屏播放";
 
@@ -36,36 +40,24 @@ public final class LoopScenarioTest {
                 new ToolCall("id-" + name, name, Json.obj(args))), "tool_calls");
     }
 
+    private static ChatResponse calls(ToolCall... calls) {
+        return new ChatResponse("", Arrays.asList(calls), "tool_calls");
+    }
+
     private static NodeIndex.Node node(int id, String text, String description) {
         return new NodeIndex.Node(id, text, description, true, false, false,
                 0, 0, 200, 100);
     }
 
-    private static NodeIndex.Node focusedNode(int id, String text, String description) {
-        return new NodeIndex.Node(id, text, description, true, true, true,
-                0, 0, 200, 100);
-    }
-
     private static ScreenFacts facts(NodeIndex.Node... nodes) {
-        return facts(1, nodes);
-    }
-
-    private static ScreenFacts facts(int windowId, NodeIndex.Node... nodes) {
         return ScreenFacts.from(new NodeIndex(Arrays.asList(nodes), true, false,
-                new ArrayList<int[]>()), "test.video", windowId, 1000, 600);
+                new ArrayList<int[]>()), "test.video", 1, 1000, 600);
     }
 
     private static ScreenFacts launcherFacts() {
         return ScreenFacts.from(new NodeIndex(
                 Collections.singletonList(node(1, "桌面", "")), true, false,
-                new ArrayList<int[]>()), "app.halotv.launcher", 1, 1000, 600);
-    }
-
-    private static ScreenFacts partialVideoFacts() {
-        return ScreenFacts.from(new NodeIndex(Arrays.asList(
-                node(1, "搜索", ""), node(12, "西游记", "电视剧")),
-                false, false, new ArrayList<int[]>()),
-                "test.video", 1, 1000, 600);
+                new ArrayList<int[]>()), "app.launcher", 1, 1000, 600);
     }
 
     private static List<ScreenFacts> standardFrames() {
@@ -80,64 +72,23 @@ public final class LoopScenarioTest {
         return frames;
     }
 
-    private static List<ScreenFacts> fourStepFramesBeforeFreshPreview() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts(node(1, "搜索", ""), node(99, "结果网格", ""),
-                node(13, "新西游记", "电视剧")));
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(1, "搜索", ""), focusedNode(12, "西游记", "电视剧")));
-        frames.add(facts(2, node(8, "第01集", ""), node(12, "收藏", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(2, focusedNode(8, "第01集", ""), node(12, "收藏", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(2, focusedNode(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(3, node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        return frames;
-    }
-
     private static final class Device implements TaskRunner.Port {
         final TaskSession task;
         final Deque<ChatResponse> responses;
         final List<ScreenFacts> frames;
-        final Deque<ScreenFacts> probeFrames = new ArrayDeque<>();
         final List<String> sent = new ArrayList<>();
         final List<String> actions = new ArrayList<>();
         final List<String> uploads = new ArrayList<>();
         final List<String> bodies = new ArrayList<>();
         final List<String> traces = new ArrayList<>();
         final List<List<String>> offered = new ArrayList<>();
-        final List<Integer> offeredExecutions = new ArrayList<>();
-        final List<Integer> failedCaptures = new ArrayList<>();
-        int asks, captures, waits, localCaptures, localProbes;
-        int observed = -1;
-        int failFrame;
-        int failProbeAt;
-        int extraFailedFrames;
-        boolean sensitiveFailure;
-        boolean genericCaptureFailure;
-        boolean genericProbeFailure;
-        boolean genericStaleFailure;
-        int staleCheckAt;
-        int checkCalls;
-        boolean sensitiveCheckFailure;
-        boolean cancelOnLocalFrame;
-        int cancelOnAwaitChange;
-        int retryPreparationsOnAsk;
-        int failActionAt;
-        int actionAttempts;
-        int failSendAt;
-        int sendAttempts;
-        int cancelOnWait;
-        int cancelBeforeActionAt;
-        int cancelOnResponse;
-        boolean deterministicOuterRules;
+        int asks, captures, waits, observed = -1;
+        int failFrame, extraFailedFrames, staleCheckAt, checkCalls;
+        int failActionAt, actionAttempts, failSendAt, sendAttempts;
+        int cancelOnWait, cancelBeforeActionAt, cancelOnResponse;
         String utterance = USER;
         long now;
-        long nextProbeNow;
-        long nextActionNow;
+        SkillCatalog manuals = videoCatalog("6.2.14");
 
         Device(LoopMode mode, List<ScreenFacts> frames, ChatResponse... responses) {
             this(1L, null, mode, frames, responses);
@@ -145,81 +96,53 @@ public final class LoopScenarioTest {
 
         Device(long generation, NativeSearchGate nativeSearches, LoopMode mode,
                List<ScreenFacts> frames, ChatResponse... responses) {
+            AppSettings.Snapshot settings = new AppSettings.Snapshot(Json.obj(
+                    "api_base_url", "https://example.org", "api_key", "test",
+                    "screen_all_requests", true));
             task = nativeSearches == null
-                    ? new TaskSession(generation, new AppSettings.Snapshot(Json.obj(
-                    "api_base_url", "https://example.org", "api_key", "test",
-                    "screen_all_requests", true)), () -> now, mode)
-                    : new TaskSession(generation, new AppSettings.Snapshot(Json.obj(
-                    "api_base_url", "https://example.org", "api_key", "test",
-                    "screen_all_requests", true)), () -> now, mode, nativeSearches);
+                    ? new TaskSession(generation, settings, () -> now, mode)
+                    : new TaskSession(generation, settings, () -> now, mode, nativeSearches);
             task.budget = new TaskBudget(0);
             this.frames = frames;
             this.responses = new ArrayDeque<>(Arrays.asList(responses));
         }
 
         String run() {
-            return new TaskRunner(task, this, utterance, Collections.emptyMap(),
-                    new FakeVideoProfile(deterministicOuterRules)).run();
+            return new TaskRunner(task, this, utterance, Collections.emptyMap()).run();
         }
 
+        @Override public SkillCatalog manuals() { return manuals; }
         @Override public boolean send(String command) {
             sendAttempts++;
-            sent.add(command);
             if (sendAttempts == failSendAt) throw new IllegalStateException("native interrupted");
+            sent.add(command);
             return true;
         }
         @Override public boolean remember(String preference) { return false; }
+        @Override public String weather(String day) { return "晴"; }
+        @Override public String news(String category) { return "新闻"; }
         @Override public List<Map<String, Object>> initial(String user) {
-            return new ArrayList<>(Collections.singletonList(Messages.text("user", user)));
+            List<Map<String, Object>> prefix = new ArrayList<>();
+            prefix.add(Messages.text("system", "固定系统规则"));
+            prefix.add(Messages.text("user", user));
+            return prefix;
         }
         @Override public Map<String, McpTool> discover() { return Collections.emptyMap(); }
         @Override public Map<String, Object> observe() {
             observed = ++captures - 1;
-            if (failsCapture()) {
-                if (sensitiveFailure) throw new app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException("blocked");
-                if (genericCaptureFailure) throw new IllegalStateException("capture failed");
+            if (failFrame > 0 && captures >= failFrame
+                    && captures < failFrame + 1 + extraFailedFrames) {
                 throw FrameCaptureException.of(FrameCaptureException.Reason.CAPTURE_TIMEOUT,
                         "capture failed");
             }
-            return Json.obj("image", "F" + captures, "nodes", Collections.singletonList("n" + captures),
-                    "coverage", "complete", "action_hint", "");
-        }
-        @Override public ScreenFacts currentFacts(GoalSpec goal) {
-            return observed < 0 || frames.isEmpty() ? null
-                    : frames.get(Math.min(observed, frames.size() - 1));
-        }
-        @Override public ScreenFacts captureFacts(GoalSpec goal) {
-            localCaptures++;
-            observed = ++captures - 1;
-            if (failsCapture()) {
-                if (sensitiveFailure) throw new app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException("blocked");
-                if (genericCaptureFailure) throw new IllegalStateException("capture failed");
-                throw FrameCaptureException.of(FrameCaptureException.Reason.CAPTURE_TIMEOUT,
-                        "capture failed");
-            }
-            if (cancelOnLocalFrame) task.token.cancel();
-            return currentFacts(goal);
-        }
-        @Override public ScreenFacts probeFacts(GoalSpec goal) {
-            localProbes++;
-            if (localProbes == failProbeAt) {
-                if (genericProbeFailure) throw new IllegalStateException("probe transition");
-                throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
-                        "probe transition");
-            }
-            if (nextProbeNow > 0L) {
-                now = nextProbeNow;
-                nextProbeNow = 0L;
-            }
-            return probeFrames.isEmpty() ? currentFacts(goal) : probeFrames.removeFirst();
+            return Json.obj("image", "F" + captures,
+                    "nodes", Collections.singletonList("node-" + captures),
+                    "coverage", "complete", "action_hint", "hint-" + captures);
         }
         @Override public void checkFrame() {
             checkCalls++;
-            if (sensitiveCheckFailure) {
-                throw new app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException("blocked");
-            }
-            if (checkCalls == staleCheckAt) {
-                if (genericStaleFailure) throw new IllegalStateException("stale frame");
+            if (staleCheckAt > 0 && captures == staleCheckAt) {
+                staleCheckAt = 0;
                 throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
                         "stale frame");
             }
@@ -228,989 +151,104 @@ public final class LoopScenarioTest {
         @Override public void awaitChange(long limitMs) {
             waits++;
             now += limitMs;
-            if (cancelOnAwaitChange == waits) task.token.cancel();
-        }
-        @Override public void awaitOutcome(long beforeSequence, long limitMs, boolean searchProbe) {
-            waits++;
-            now += limitMs;
-            if (cancelOnWait == waits) {
-                task.token.cancel();
-                task.check();
-            }
-        }
-        @Override public int usedActions() { return task.budget.usedActions(); }
-        @Override public long remainingMs() { return task.remaining(); }
-        @Override public long markBeforeAction() {
-            if (cancelBeforeActionAt == actionAttempts + 1) task.token.cancel();
-            return 0;
+            if (cancelOnWait == waits) task.token.cancel();
         }
         @Override public String act(ToolCall call) {
-            task.check();
             actionAttempts++;
-            if (actionAttempts == failActionAt) throw new IllegalStateException("bridge interrupted");
-            task.check();
-            assertTrue(task.budget.tryScreenAction(now));
-            actions.add(call.getName() + ":" + call.argumentString("node_id"));
-            if (nextActionNow > 0L) {
-                now = nextActionNow;
-                nextActionNow = 0L;
+            if (cancelBeforeActionAt == actionAttempts) {
+                task.token.cancel();
+                throw new CancelToken.CancelledException();
             }
+            if (failActionAt == actionAttempts) throw new IllegalStateException("action interrupted");
+            task.budget.tryScreenAction(now);
+            actions.add(call.getName() + ":" + call.argumentString("node_id"));
             return "sent";
         }
-        @Override public String weather(String day) { return ""; }
-        @Override public String news(String category) { return ""; }
+        @Override public ScreenFacts currentFacts() {
+            return observed < 0 || frames.isEmpty() ? null
+                    : frames.get(Math.min(observed, frames.size() - 1));
+        }
+        @Override public int usedActions() { return actions.size(); }
+        @Override public long remainingMs() { return task.remaining(); }
+        @Override public long markBeforeAction() { return actions.size(); }
+        @Override public void awaitOutcome(long beforeSequence, long limitMs, boolean searchProbe) {
+            awaitChange(limitMs);
+        }
         @Override public void trace(String message) { traces.add(message); }
         @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
-            int askNumber = asks + 1;
-            int preparations = askNumber == retryPreparationsOnAsk ? 3 : 1;
-            for (int attempt = 0; attempt < preparations; attempt++) {
-                try {
-                    ChatClient.Request request = source.beforeUpload(source.prepare());
-                    String body = Json.write(request.messages);
-                    bodies.add(body);
-                    for (int frame = 1; frame <= captures + 1; frame++) {
-                        if (body.contains("base64,F" + frame)) uploads.add("F" + frame);
-                    }
-                    List<String> names = new ArrayList<>();
-                    for (ToolSpec tool : request.tools) names.add(tool.getName());
-                    offered.add(names);
-                    offeredExecutions.add(task.metrics.callsExecuted);
-                } finally {
-                    source.release();
-                }
-            }
-            // A preparation intercepted by the deterministic inner loop never becomes an
-            // HTTP request or consumes a model response.
             asks++;
+            ChatClient.Request request = source.beforeUpload(source.prepare());
+            try {
+                String body = Json.write(request.messages);
+                bodies.add(body);
+                for (int frame = 1; frame <= captures + 1; frame++) {
+                    if (body.contains("base64,F" + frame)) uploads.add("F" + frame);
+                }
+                List<String> names = new ArrayList<>();
+                for (ToolSpec tool : request.tools) names.add(tool.getName());
+                offered.add(names);
+            } finally {
+                source.release();
+            }
             now += 1_000L;
-            if (responses.isEmpty()) throw new IOException("no scripted response");
-            ChatResponse next = responses.removeFirst();
             if (cancelOnResponse == asks) {
                 task.token.cancel();
                 task.check();
             }
+            ChatResponse next = responses.pollFirst();
+            if (next == null) throw new IOException("no scripted response");
             return next;
         }
-
-        private boolean failsCapture() {
-            return failedCaptures.contains(captures) || failFrame > 0 && captures >= failFrame
-                    && captures <= failFrame + extraFailedFrames;
-        }
     }
 
-    @Test public void v01DualLoopSavesOneModelTurnWithoutUploadingTheLocalFrame() {
-        Device baseline = new Device(LoopMode.BASELINE, standardFrames(),
+    @Test public void modelDirectsSearchAndTwoScreenActionsWithoutLocalAutomation() {
+        Device device = new Device(LoopMode.GUARDED, standardFrames(),
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_tap", "node_id", "12"), call("screen_tap", "node_id", "7"),
+                call("screen_tap", "node_id", "12"),
+                call("screen_tap", "node_id", "7"),
                 answer("已经为您全屏播放。"));
-        assertEquals("已经为您全屏播放。", baseline.run());
-
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型可能误报，但本地证据应约束结果"));
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-
-        assertEquals(4, baseline.asks);
-        assertEquals(2, video.asks);
-        assertEquals(4, baseline.captures);
-        assertEquals(4, video.captures);
-        assertEquals(0, baseline.localCaptures);
-        assertEquals(1, video.localCaptures);
-        assertEquals(Arrays.asList("F1", "F2", "F3", "F4"), baseline.uploads);
-        assertEquals(Arrays.asList("F1", "F2"), video.uploads);
-        assertEquals(1, video.sent.size());
-        assertEquals(Arrays.asList("screen_tap:12", "screen_tap:7"), video.actions);
-        assertEquals(2, baseline.actions.size());
-        assertEquals(3, baseline.waits);
-        assertEquals(3, video.waits);
-        assertTrue(baseline.task.completed);
-        assertTrue(video.task.completed);
-        assertTrue(video.offered.get(1).contains("screen_navigate"));
-        assertEquals(video.offered.get(0), video.offered.get(1));
-        assertEquals(1, video.responses.size());
-        assertEquals(2, video.usedActions());
-        assertTrue(video.task.notebook.hasMilestone(VideoSkill.MILESTONE_FULLSCREEN));
-        assertTrue(video.task.notebook.hasMilestone(VideoSkill.MILESTONE_PLAYBACK));
-    }
-
-    @Test public void nonVideoNativeCommandsIgnoreAccidentalObservationAndFinishSilently() {
-        Device music = new Device(LoopMode.VIDEO, Collections.singletonList(launcherFacts()),
-                call("sharjeck_execute", "text", "我想听刀郎的西海情歌", "observe_after", true),
-                answer("指令已发出，没能确认结果。"));
-        music.utterance = "我想听刀郎的西海情歌";
-        music.deterministicOuterRules = true;
-
-        assertEquals("", music.run());
-        assertEquals(Collections.singletonList("我想听刀郎的西海情歌"), music.sent);
-        assertEquals(1, music.asks);
-        assertEquals(1, music.task.nativeCalls);
-        assertEquals(0, music.waits);
-        assertFalse(music.task.review);
-        assertTrue(music.traces.contains("native_handoff owner=sharjeck"));
-
-        Device app = new Device(LoopMode.VIDEO, Collections.singletonList(launcherFacts()),
-                call("sharjeck_execute", "text", "打开文件管理", "observe_after", true),
-                answer("指令已发出，没能确认结果。"));
-        app.utterance = "打开文件管理";
-        app.deterministicOuterRules = true;
-
-        assertEquals("", app.run());
-        assertEquals(Collections.singletonList("打开文件管理"), app.sent);
-        assertEquals(1, app.asks);
-        assertEquals(0, app.waits);
-        assertFalse(app.task.review);
-    }
-
-    @Test public void explicitVideoGoalDoesNotOverrideAModelRefusal() {
-        Device device = new Device(LoopMode.VIDEO, standardFrames(),
-                answer("我现在无法操作电视。"));
-
-        assertEquals("我现在无法操作电视。", device.run());
-        assertTrue(device.sent.isEmpty());
-        assertEquals(0, device.task.nativeCalls);
-        assertEquals(1, device.asks);
-        assertTrue(device.actions.isEmpty());
-    }
-
-    @Test public void modelClarificationIsNeverReplacedByTheFallbackSearch() {
-        String clarification = "您想看86版还是2011版？";
-        Device device = new Device(LoopMode.VIDEO, standardFrames(), answer(clarification));
-
-        assertEquals(clarification, device.run());
-        assertTrue(device.sent.isEmpty());
-        assertTrue(device.actions.isEmpty());
-        assertEquals(1, device.asks);
-    }
-
-    @Test public void reviewedProfileCompletesDeterministicallyWithoutSearchOrModel() {
-        Device video = new Device(LoopMode.VIDEO, standardFramesWithoutHome(),
-                answer("模型复核"));
-        video.deterministicOuterRules = true;
-
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-        assertTrue(video.sent.isEmpty());
-        assertEquals(0, video.task.nativeCalls);
-        assertEquals(Arrays.asList("screen_tap:12", "screen_tap:7"), video.actions);
-        assertEquals(0, video.asks);
-        assertEquals(0, video.bodies.size());
-        assertEquals(3, video.captures);
-        assertEquals(1, video.localCaptures);
-        assertTrue(video.uploads.isEmpty());
-        assertEquals(1, video.task.metrics.callsExecuted);
-        assertEquals(1, video.responses.size());
-    }
-
-    @Test public void fourLocalStepsResumeOnceForFreshVerifiedFullscreenAction() {
-        List<ScreenFacts> frames = fourStepFramesBeforeFreshPreview();
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型可能误报"));
-        video.deterministicOuterRules = true;
-        video.probeFrames.add(frames.get(4));
-        video.probeFrames.add(frames.get(5));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(video.actions.toString() + " " + video.traces,
-                Arrays.asList("screen_swipe:null", "screen_tap:12", "screen_tap:12",
-                        "screen_tap:8", "screen_tap:8", "screen_tap:7"), video.actions);
-        assertEquals(6, video.usedActions());
-        assertEquals(4, video.localCaptures);
-        assertEquals(2, video.localProbes);
-        assertEquals(0, video.asks);
-        assertTrue(video.bodies.isEmpty());
-        assertTrue(video.uploads.isEmpty());
-        assertEquals(1, video.responses.size());
-        assertTrue(video.traces.contains("native_goal reason=fresh_playback_continuation"));
-        assertTrue(video.traces.contains("native_complete reason=verified_terminal_frame"));
-    }
-
-    @Test public void fourthFocusedEpisodeUsesFifthActionInsteadOfWaitingForPlayback() {
-        List<ScreenFacts> frames = fourStepFramesBeforeFreshPreview();
-        frames.set(5, frames.get(4));
-        Device video = new Device(LoopMode.VIDEO, frames, answer("不应到达"));
-        video.deterministicOuterRules = true;
-        video.probeFrames.add(frames.get(6));
-
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-        assertEquals(Arrays.asList("screen_swipe:null", "screen_tap:12", "screen_tap:12",
-                "screen_tap:8", "screen_tap:8"), video.actions);
-        assertEquals(5, video.usedActions());
-        assertEquals(1, video.localProbes);
-        assertTrue(video.bodies.isEmpty());
-        assertTrue(video.uploads.isEmpty());
-        assertTrue(video.task.completed);
-        assertFalse(video.traces.toString().contains("fresh_playback_continuation"));
-        assertTrue(video.traces.toString().contains("goal_result kind=COMPLETED"));
-    }
-
-    @Test public void missingPreviewStopsAfterTheOneFocusedActivation() {
-        List<ScreenFacts> frames = fourStepFramesBeforeFreshPreview();
-        frames.set(5, facts(2, node(8, "HD国语", ""), node(9, "第02集", ""),
-                node(12, "收藏", ""), node(10, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型可能误报"));
-        video.deterministicOuterRules = true;
-        for (int probe = 0; probe < 24; probe++) video.probeFrames.add(frames.get(5));
-
-        assertEquals("播放指令已发出，请稍等。", video.run());
-        assertEquals(Arrays.asList("screen_swipe:null", "screen_tap:12", "screen_tap:12",
-                "screen_tap:8", "screen_tap:8"), video.actions);
-        assertEquals(5, video.usedActions());
-        assertFalse(video.traces.toString().contains("fresh_playback_continuation"));
-    }
-
-    @Test public void interruptedInnerLoopRefreshesDelayedPreviewBeforeFinalReview() {
-        List<ScreenFacts> frames = fourStepFramesBeforeFreshPreview();
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型可能误报"));
-        video.deterministicOuterRules = true;
-        // Keep the preview page stable across the failed outer capture and its retry.
-        frames.add(6, frames.get(5));
-        video.failFrame = 6;
-        video.probeFrames.add(frames.get(5));
-
-        String reply = video.run();
-        assertEquals(state(video), "已经为您全屏播放。", reply);
-        assertEquals(Arrays.asList("screen_swipe:null", "screen_tap:12", "screen_tap:12",
-                "screen_tap:8", "screen_tap:8", "screen_tap:7"), video.actions);
-        assertEquals(6, video.usedActions());
-        assertEquals(1, video.localProbes);
-        assertEquals(0, video.asks);
-        assertTrue(video.bodies.isEmpty());
-        assertTrue(video.uploads.isEmpty());
-        assertTrue(video.traces.toString().contains("fresh_playback_continuation"));
-    }
-
-    @Test public void playbackTransitionWithoutLoadingTextStillRefreshesFullscreen() {
-        List<ScreenFacts> frames = fourStepFramesBeforeFreshPreview();
-        frames.set(4, facts(2, node(1, "播放器切换", "")));
-        frames.set(5, facts(2, node(1, "播放器切换", "")));
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型可能误报"));
-        video.deterministicOuterRules = true;
-        video.probeFrames.add(frames.get(6));
-
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-        assertEquals(Arrays.asList("screen_swipe:null", "screen_tap:12", "screen_tap:12",
-                "screen_tap:8"), video.actions);
-        assertEquals(1, video.localProbes);
-        assertTrue(video.uploads.isEmpty());
-        assertTrue(video.task.completed);
-        assertTrue(state(video), video.traces.toString().contains("goal_result kind=COMPLETED")
-                || video.traces.toString().contains(
-                "native_complete reason=verified_terminal_frame"));
-    }
-
-    @Test public void fourthFocusWaitsThroughUnclassifiedTransitionAndCompletesLocally() {
-        List<ScreenFacts> frames = fourStepFramesBeforeFreshPreview();
-        frames.set(4, facts(2, node(1, "播放器切换", "")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                answer("不应到达"));
-        video.deterministicOuterRules = true;
-        video.probeFrames.add(frames.get(6));
-
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-        assertEquals(Arrays.asList("screen_swipe:null", "screen_tap:12", "screen_tap:12",
-                "screen_tap:8", "screen_tap:7"), video.actions);
-        assertEquals(5, video.usedActions());
-        assertEquals(0, video.localProbes);
-        assertEquals(0, video.asks);
-        assertTrue(video.bodies.isEmpty());
-        assertEquals(1, video.responses.size());
-        assertTrue(video.task.completed);
-        assertTrue(video.traces.toString().contains("goal_result kind=COMPLETED")
-                || video.traces.toString().contains(
-                "native_complete reason=verified_terminal_frame"));
-    }
-
-    @Test public void terminalFramePreparedForReviewCompletesWithoutHttp() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
-                answer("不应到达"));
-        video.nextActionNow = 29_000L;
-
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-        assertEquals(1, video.asks);
-        assertEquals(1, video.bodies.size());
-        assertEquals(Collections.singletonList("F1"), video.uploads);
-        assertEquals(1, video.responses.size());
-        assertEquals(29_450L, video.now);
-        assertTrue(video.task.completed);
-        assertTrue(video.traces.toString().contains("native_complete reason=verified_terminal_frame"));
-    }
-
-    @Test public void delayedPlayerProbeCompletesWithoutAnotherCaptureOrHttp() {
-        ScreenFacts detail = facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧"));
-        ScreenFacts transition = facts(node(1, "播放器切换", ""));
-        ScreenFacts fullscreen = facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧"));
-        Device video = new Device(LoopMode.VIDEO, Arrays.asList(detail, transition),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
-                answer("不应到达"));
-        video.probeFrames.add(fullscreen);
-        video.nextActionNow = 29_000L;
-        video.deterministicOuterRules = true;
-        video.task.nativeCalls = 1;
-
-        String reply = video.run();
-        String state = video.traces + " asks=" + video.asks + " actions=" + video.actions
-                + " probes=" + video.localProbes + " captures=" + video.captures
-                + " now=" + video.now + " skill=" + video.task.skillEntered;
-        assertEquals(state, "已经为您全屏播放。", reply);
-        assertEquals(0, video.asks);
-        assertTrue(video.bodies.isEmpty());
-        assertTrue(video.uploads.isEmpty());
-        assertEquals(2, video.captures);
-        assertEquals(1, video.localProbes);
-        assertEquals(2, video.responses.size());
-        assertTrue(video.task.completed);
-    }
-
-    @Test public void slowActivatedPlayerFinishesWithPendingReceiptInsteadOfTimeout() {
-        ScreenFacts detail = facts(focusedNode(8, "第01集", ""),
-                node(12, "收藏", ""), node(10, "西游记", "电视剧"));
-        Device video = new Device(LoopMode.VIDEO, Collections.singletonList(detail),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
-                answer("不应到达"));
-        for (int probe = 0; probe < 24; probe++) video.probeFrames.add(detail);
-
-        assertEquals("播放指令已发出，请稍等。", video.run());
-        assertEquals(1, video.asks);
-        assertEquals(1, video.actions.size());
-        assertEquals(24, video.localProbes);
-        assertEquals(1, video.responses.size());
-        assertTrue(video.task.completed);
-        assertTrue(video.traces.toString().contains("goal_result kind=PLAYBACK_PENDING"));
-    }
-
-    @Test public void atomicScreenActionCannotBypassTheOfferedVideoGoalTool() {
-        Device device = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_tap", "x", 900, "y", 500), answer("已经播放"));
-
         assertEquals("已经为您全屏播放。", device.run());
         assertEquals(Collections.singletonList("我想看电视剧西游记"), device.sent);
         assertEquals(Arrays.asList("screen_tap:12", "screen_tap:7"), device.actions);
-        assertEquals(2, device.asks);
-        assertEquals(device.offered.get(0), device.offered.get(1));
-        assertTrue(device.traces.contains("native_goal reason=atomic_screen_action_replaced"));
-        assertFalse(device.actions.toString().contains("900"));
+        assertEquals(4, device.asks);
+        assertEquals(Arrays.asList("F1", "F2", "F3", "F4"), device.uploads);
+        assertStableSkillReadCatalog(device);
     }
 
-    @Test public void zeroActionTransitionHandoffGetsOnlyOneFreshFrameRetry() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "正在搜索", "")));
-        frames.addAll(standardFrames().subList(1, standardFrames().size()));
-        Device device = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经播放"));
-        device.probeFrames.add(facts(node(1, "其他页面", "")));
-
-        assertEquals("已经为您全屏播放。", device.run());
-        assertEquals(1, device.sent.size());
-        assertEquals(2, device.actions.size());
-        assertEquals(3, device.asks);
-        assertEquals(1, device.localProbes);
+    @Test public void currentApplicationManualIsPreloadedWithoutAnExtraModelTurn() {
+        Device device = new Device(LoopMode.GUARDED,
+                Collections.singletonList(standardFrames().get(1)), answer("看到了。"));
+        assertEquals("看到了。", device.run());
+        assertEquals(1, device.asks);
+        assertTrue(device.bodies.get(0).contains("skill_read"));
+        assertTrue(device.bodies.get(0).contains("VIDEO_MANUAL_MARKER"));
+        assertEquals(Collections.singletonList("F1"), device.uploads);
+        assertStableSkillReadCatalog(device);
     }
 
-    @Test public void v02SameTitleWithoutReliableTypeNeverClicksTheFirstResult() {
-        List<ScreenFacts> frames = standardFrames();
-        frames.set(1, facts(node(1, "搜索", ""), node(12, "西游记", ""),
-                node(13, "西游记", "")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_tap", "node_id", "12"));
-        assertTrue(video.run().contains("没能"));
-        assertTrue(video.actions.isEmpty());
-        assertEquals(0, video.localProbes);
-        assertEquals(video.offered.get(0), video.offered.get(1));
-        assertTrue(video.offered.get(1).contains("screen_navigate"));
-        assertTrue(video.offered.get(1).contains("screen_tap"));
+    @Test public void modelRefusalAndClarificationAreNeverReplacedBySearch() {
+        for (String text : new String[]{"我现在无法操作电视。", "您想看86版还是2011版？"}) {
+            Device device = new Device(LoopMode.GUARDED, standardFrames(), answer(text));
+            assertEquals(text, device.run());
+            assertTrue(device.sent.isEmpty());
+            assertTrue(device.actions.isEmpty());
+            assertEquals(1, device.asks);
+        }
     }
 
-    @Test public void loadingSearchIsOfferedToTheInnerLoopAndWaitsWithoutAnotherModelTurn() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "正在搜索", "")));
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-        video.probeFrames.add(frames.get(2));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(2, video.asks);
-        assertEquals(1, video.localProbes);
-        assertEquals(2, video.actions.size());
-        assertEquals(Arrays.asList("F1", "F2"), video.uploads);
-        assertTrue(video.offered.get(1).contains("screen_navigate"));
-    }
-
-    @Test public void focusedResultAllowsOneConfirmationAndVerifiedDetailWindowChange() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(1, "搜索", ""), focusedNode(12, "西游记", "电视剧")));
-        frames.add(facts(2, node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(3, node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(Arrays.asList("screen_tap:12", "screen_tap:12", "screen_tap:7"),
-                video.actions);
-        assertEquals(3, video.usedActions());
-        assertEquals(2, video.localCaptures);
-        assertEquals(2, video.asks);
-    }
-
-    @Test public void resultDetailTransitionIsWaitedOutBeforeTheFinalReview() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(1, "搜索", ""), focusedNode(12, "西游记", "电视剧")));
-        frames.add(facts(2, node(1, "", "")));
-        frames.add(facts(2, node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(3, node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-        video.probeFrames.add(frames.get(4));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(2, video.asks);
-        assertEquals(1, video.localProbes);
-        assertEquals(3, video.localCaptures);
-        assertEquals(Arrays.asList("screen_tap:12", "screen_tap:12", "screen_tap:7"),
-                video.actions);
-        assertEquals(Arrays.asList("F1", "F2"), video.uploads);
-        assertEquals(video.offered.get(0), video.offered.get(1));
-    }
-
-    @Test public void slowDetailPlayerIsAwaitedBeforeThePreviewAction() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts(node(1, "搜索", ""), focusedNode(12, "西游记", "电视剧")));
-        frames.add(facts(2, node(1, "", "")));
-        frames.add(facts(2, node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(3, node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-        for (int probe = 0; probe < 16; probe++) video.probeFrames.add(frames.get(1));
-        video.probeFrames.add(frames.get(2));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(17, video.localProbes);
-        assertEquals(Arrays.asList("screen_tap:12", "screen_tap:7"), video.actions);
-        assertEquals(0, video.sendAttempts);
-    }
-
-    @Test public void videoGoalUsesCanonicalSearchAndAlwaysReviewsWhenVisual() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "全屏"),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(Collections.singletonList("我想看电视剧西游记"), video.sent);
-        assertEquals(2, video.asks);
-        assertEquals(2, video.actions.size());
-    }
-
-    @Test public void nativeTransitionIsProbedOnceWithoutAnExtraModelTurn() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "影视切换中", "")));
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-        video.probeFrames.add(frames.get(2));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(2, video.asks);
-        assertEquals(1, video.localProbes);
-        assertEquals(Arrays.asList("F1", "F3"), video.uploads);
-        assertEquals(2, video.actions.size());
-    }
-
-    @Test public void nativeColdStartWaitsForTheVideoAppWithoutRepeatingSearchOrModel() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(launcherFacts());
-        frames.add(launcherFacts());
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型复核"));
-        video.deterministicOuterRules = true;
-        for (int probe = 0; probe < 6; probe++) video.probeFrames.add(launcherFacts());
-        video.probeFrames.add(frames.get(1));
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(1, video.sendAttempts);
-        assertEquals(7, video.localProbes);
-        assertEquals(2, video.actions.size());
-        assertEquals(0, video.asks);
-        assertEquals(0, video.bodies.size());
-        assertTrue(video.uploads.isEmpty());
-    }
-
-    @Test public void bareTitleNativeSearchRecoversFromCaptureFailureAndEntersLocalGoal() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(launcherFacts());
-        frames.add(facts(node(1, "搜索", ""), node(12, "红楼梦", "电视剧")));
-        // The failed capture consumes one observation. Keep a fresh result page for the retry.
-        frames.add(facts(node(1, "搜索", ""), node(12, "红楼梦", "电视剧")));
-        frames.add(facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "红楼梦", "电视剧")));
-        frames.add(facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "红楼梦", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧红楼梦", "observe_after", true),
-                answer("模型复核"));
-        video.utterance = "播放红楼梦";
-        video.deterministicOuterRules = true;
-        video.failedCaptures.add(2);
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(Collections.singletonList("我想看电视剧红楼梦"), video.sent);
-        assertEquals(Arrays.asList("screen_tap:12", "screen_tap:7"), video.actions);
-        assertNotNull(video.task.goal);
-        assertEquals("红楼梦", video.task.goal.title);
-        assertTrue(video.traces.contains("native_goal reason=model_classified_bare_title"));
-        assertTrue(video.traces.toString(), video.traces.contains(
-                "frame_unavailable stage=prepare attempts=1 reason=CAPTURE_TIMEOUT"));
-        assertEquals(1, video.task.nativeCalls);
-        assertTrue("the model must not end the task after the failed capture",
-                video.actions.size() == 2);
-    }
-
-    @Test public void incompleteNativeScanIsReplacedBeforeAnyGoalAction() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(partialVideoFacts());
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                node(7, "", ""), node(9, "预览播放中", ""),
-                node(10, "西游记", "电视剧")));
-        frames.add(facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型复核"));
-        video.deterministicOuterRules = true;
-
-        assertEquals(state(video), "已经为您全屏播放。", video.run());
-        assertEquals(0, video.sendAttempts);
-        assertEquals(0, video.localProbes);
-        assertEquals(2, video.actions.size());
-        assertTrue(video.uploads.isEmpty());
-        assertTrue(video.traces.contains("frame_retry stage=incomplete_scan"));
-    }
-
-    @Test public void nativeProbeFailureRefreshesInsteadOfDroppingTheWholeFrame() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "影视切换中", "")));
-        frames.add(facts(node(1, "影视切换中", "")));
-        frames.addAll(standardFrames().subList(1, standardFrames().size()));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("模型复核"));
-        video.failProbeAt = 1;
-        video.failFrame = 2;
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(2, video.asks);
-        assertEquals(1, video.localProbes);
-        assertEquals(2, video.actions.size());
-        assertFalse(video.bodies.get(1).contains("本轮截图不可用"));
-    }
-
-    @Test public void v03BlankRectangleIsNotAPlayingPreviewAndResultIsNotRepeated() {
-        List<ScreenFacts> frames = standardFrames();
-        frames.set(2, facts(node(7, "", ""), node(10, "西游记", "电视剧")));
-        frames.set(3, frames.get(2));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经播放"));
-        assertEquals("指令已发出，没能确认结果。", video.run());
-        assertEquals(Collections.singletonList("screen_tap:12"), video.actions);
-        assertEquals(1, video.localCaptures);
-        assertReadOnlyOffer(video, 2);
-    }
-
-    @Test public void reviewedNoticeAllowsOneCanonicalResearchBeforeTheFormalSkill() {
-        List<ScreenFacts> frames = Arrays.asList(
-                facts(),
-                facts(node(1, "测试公告可关闭", "")),
-                // The real home can contain watch-history episodes and a favorite button;
-                // generic classification then says VIDEO_DETAIL and review says MISMATCH.
-                facts(node(1, "影视首页", ""), node(2, "第1集", ""), node(3, "收藏", "")),
-                facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")),
-                facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                        node(7, "", ""), node(9, "预览播放中", ""),
-                        node(10, "西游记", "电视剧")),
-                facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                        node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                // The exact notice is intercepted locally before HTTP. No scripted goal
-                // response is consumed; the next real model response is the final review.
-                answer("模型复核"));
-
-        String noticeResult = video.run();
-        assertEquals("actions=" + video.actions + " sends=" + video.sent
-                        + " captures=" + video.captures + " offered=" + video.offered
-                        + " traces=" + video.traces,
-                "已经为您全屏播放。", noticeResult);
-        assertEquals(2, video.sendAttempts);
-        assertEquals(video.sent.get(0), video.sent.get(1));
-        assertEquals(state(video),
-                Arrays.asList("screen_key:null", "screen_tap:12", "screen_tap:7"), video.actions);
-        assertEquals(1, video.asks);
-        assertEquals(1, video.bodies.size());
-        assertTrue(video.task.skillEntered);
-    }
-
-    @Test public void noticeResearchWithoutResultsCannotBeDescribedAsPlayback() {
-        List<ScreenFacts> frames = Arrays.asList(
-                facts(), facts(node(1, "测试公告可关闭", "")),
-                facts(node(1, "影视首页", "")), facts(node(1, "影视首页", "")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                // Local notice interception does not consume a model response.
-                answer("已经播放"));
-
-        assertEquals("指令已发出，没能确认结果。", video.run());
-        assertEquals(2, video.sendAttempts);
-        assertEquals(2, video.asks);
-        assertEquals(2, video.bodies.size());
-        assertEquals(Collections.singletonList("screen_key:null"), video.actions);
-    }
-
-    @Test public void reviewedNoticeFastPathKeepsTheWholePlaybackSequenceLocal() {
-        List<ScreenFacts> frames = Arrays.asList(
-                facts(node(1, "测试公告可关闭", "")),
-                facts(node(1, "影视首页", ""), node(2, "第1集", ""), node(3, "收藏", "")),
-                // The strict native start verifies home once more before dispatch; the
-                // following frame is the result page produced by that dispatch.
-                facts(node(1, "影视首页", ""), node(2, "第1集", ""), node(3, "收藏", "")),
-                facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")),
-                facts(node(8, "第01集", ""), node(12, "收藏", ""),
-                        node(7, "", ""), node(9, "预览播放中", ""),
-                        node(10, "西游记", "电视剧")),
-                facts(node(1, "退出全屏", ""), node(2, "播放中", ""),
-                        node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames, answer("模型复核"));
-        video.deterministicOuterRules = true;
-
-        String reply = video.run();
-        assertEquals(state(video), "已经为您全屏播放。", reply);
-        // This path starts on the notice itself, so dismissing it precedes the first search.
-        // One canonical dispatch is sufficient; no duplicate search or model call is needed.
-        assertEquals(1, video.sendAttempts);
-        assertEquals(Collections.singletonList("我想看电视剧西游记"), video.sent);
-        assertEquals(state(video),
-                Arrays.asList("screen_key:null", "screen_tap:12", "screen_tap:7"), video.actions);
-        assertEquals(0, video.asks);
-        assertTrue(video.bodies.isEmpty());
-        assertEquals(6, video.captures);
-        assertTrue(video.uploads.isEmpty());
-    }
-
-    @Test public void httpRetryCannotRepeatNativeTransitionProbeOrSearch() {
-        List<ScreenFacts> frames = new ArrayList<>();
-        frames.add(facts());
-        frames.add(facts(node(1, "影视切换中", "")));
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        frames.add(facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                answer("模型复核"));
-        video.probeFrames.add(frames.get(2));
-        video.retryPreparationsOnAsk = 2;
-
-        assertEquals("指令已发出，但没能确认结果。", video.run());
-        assertEquals(1, video.localProbes);
-        assertEquals(1, video.sendAttempts);
-        assertTrue(video.actions.isEmpty());
-    }
-
-    @Test public void v04SensitiveIntermediatePageHasNoUploadOrSecondAction() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"));
-        video.failFrame = 3;
-        video.sensitiveFailure = true;
-        assertTrue(video.run().contains("手动"));
-        assertEquals(Collections.singletonList("screen_tap:12"), video.actions);
-        assertEquals(Arrays.asList("F1", "F2"), video.uploads);
-        assertEquals(2, video.asks);
-    }
-
-    @Test public void sensitiveCaptureAfterNativeSearchSkipsTransientRetry() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true));
-        video.failFrame = 2;
-        video.sensitiveFailure = true;
-
-        assertThrows(app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException.class,
-                video::run);
-        assertEquals(1, video.asks);
-        assertEquals(2, video.captures);
-        assertEquals(1, video.waits);
-        assertTrue(video.actions.isEmpty());
-    }
-
-    @Test public void v05NewWakeBetweenStepsCancelsEveryLaterEffect() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("不应到达"));
-        video.cancelOnLocalFrame = true;
-        assertThrows(app.lingxi.assistant.llm.CancelToken.CancelledException.class, video::run);
-        assertEquals(Collections.singletonList("screen_tap:12"), video.actions);
-        assertEquals(2, video.asks);
-        assertEquals("", video.task.historyReply("旧回答"));
-        assertEquals(Arrays.asList("F1", "F2"), video.uploads);
-    }
-
-    @Test public void v06FullscreenBufferingOrMissingFrameCannotClaimPlayback() {
-        List<ScreenFacts> buffering = standardFrames();
-        buffering.set(3, facts(node(1, "退出全屏", ""), node(2, "缓冲", ""),
-                node(3, "西游记", "电视剧")));
-        Device video = new Device(LoopMode.VIDEO, buffering,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经播放"));
-        assertEquals("已经进入全屏，还没确认开始播放。", video.run());
-
-        Device missing = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经播放"));
-        missing.failFrame = 4;
-        missing.extraFailedFrames = 3;
-        assertEquals("指令已发出，没能确认结果。", missing.run());
-        assertEquals(7, missing.captures);
-        assertTrue(missing.waits >= 3);
-        assertEquals(Arrays.asList("F1", "F2"), missing.uploads);
-        assertTrue(missing.task.completed);
-        assertEquals("指令已发出，没能确认结果。",
-                missing.task.historyReply("指令已发出，没能确认结果。"));
-    }
-
-    @Test public void oneVideoCaptureFailureRetriesOnceWithoutAnExtraModelTurn() {
-        List<ScreenFacts> frames = standardFrames();
-        frames.add(2, frames.get(1));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("不应到达"));
-        video.failFrame = 2;
-
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(2, video.asks);
-        assertEquals(5, video.captures);
-        assertEquals(4, video.waits);
-        assertEquals(Arrays.asList("F1", "F3"), video.uploads);
-        assertEquals(2, video.actions.size());
-    }
-
-    @Test public void nativeColdStartRetriesTwoTransitionsButNeverExceedsThreeCaptures() {
-        List<ScreenFacts> recoveringFrames = standardFrames();
-        recoveringFrames.add(2, recoveringFrames.get(1));
-        recoveringFrames.add(3, recoveringFrames.get(1));
-        Device recovering = new Device(LoopMode.VIDEO, recoveringFrames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("不应到达"));
-        recovering.failFrame = 2;
-        recovering.extraFailedFrames = 1;
-
-        assertEquals("已经为您全屏播放。", recovering.run());
-        assertEquals(6, recovering.captures);
-        assertEquals(2, recovering.asks);
-        assertEquals(Arrays.asList("F1", "F4"), recovering.uploads);
-        assertEquals(2, recovering.actions.size());
-
-        Device unavailable = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                answer("不应直接声称播放"));
-        unavailable.failFrame = 2;
-        unavailable.extraFailedFrames = 3;
-
-        assertEquals("指令已发出，但没能确认结果。", unavailable.run());
-        assertEquals(5, unavailable.captures);
-        assertEquals(2, unavailable.asks);
-        // One native outcome wait plus three capture backoffs precedes the final failed attempt.
-        assertEquals(4, unavailable.waits);
-        assertEquals(Collections.singletonList("F1"), unavailable.uploads);
-        assertTrue(unavailable.actions.isEmpty());
-    }
-
-    @Test public void staleUploadFrameRefreshesOnceWithoutAnotherModelTurnOrAction() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                answer("完成"));
-        video.staleCheckAt = 1;
-
-        assertEquals("完成", video.run());
-        assertEquals(1, video.asks);
-        assertEquals(2, video.captures);
-        assertEquals(Collections.singletonList("F2"), video.uploads);
-        assertTrue(video.actions.isEmpty());
-        assertTrue(video.sent.isEmpty());
-        assertTrue(video.bodies.get(0).contains("base64,F2"));
-        assertFalse(video.bodies.get(0).contains("base64,F1"));
-    }
-
-    @Test public void homeRetryCannotResetTheRemainingCaptureRetryBudget() {
-        List<ScreenFacts> frames = standardFrames();
-        frames.set(2, facts(node(1, "影视首页", "")));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                answer("不应被当成播放成功"));
-        video.failedCaptures.addAll(Arrays.asList(2, 4, 5));
-
-        assertEquals("指令已发出，但没能确认结果。", video.run());
-        assertEquals(2, video.sendAttempts);
-        assertEquals(5, video.captures);
-        assertEquals(2, video.asks);
-        assertEquals(Collections.singletonList("F1"), video.uploads);
-        assertTrue(video.bodies.get(1).contains("本轮截图不可用"));
-        assertTrue(video.actions.isEmpty());
-    }
-
-    @Test public void sensitiveUploadFrameNeverEntersTheStaleRefreshPath() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("不应到达"));
-        video.sensitiveCheckFailure = true;
-
-        assertThrows(app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException.class,
-                video::run);
-        assertEquals(1, video.captures);
-        assertEquals(0, video.asks);
-        assertTrue(video.actions.isEmpty());
-        assertTrue(video.sent.isEmpty());
-    }
-
-    @Test public void oneTransientCaptureFailureRetriesWithinTheSharedBudget() {
-        Device beforeNative = new Device(LoopMode.VIDEO, standardFrames(), answer("完成"));
-        beforeNative.failFrame = 1;
-        assertEquals("完成", beforeNative.run());
-        assertEquals(2, beforeNative.captures);
-        assertEquals(1, beforeNative.waits);
-        assertTrue(beforeNative.bodies.get(0).contains("base64,F2"));
-
-        Device baseline = new Device(LoopMode.BASELINE, standardFrames(), answer("完成"));
-        baseline.failFrame = 1;
-        assertEquals("完成", baseline.run());
-        assertEquals(2, baseline.captures);
-        assertEquals(1, baseline.waits);
-        assertTrue(baseline.bodies.get(0).contains("base64,F2"));
-    }
-
-    @Test public void cancellationDuringCaptureRetryPreventsEveryLaterEffect() {
-        Device video = videoForCancellation();
-        video.failFrame = 2;
-        video.cancelOnAwaitChange = 2;
-
-        assertThrows(app.lingxi.assistant.llm.CancelToken.CancelledException.class, video::run);
-        assertEquals(2, video.captures);
-        assertEquals(2, video.waits);
-        assertEquals(1, video.asks);
-        assertEquals(2, video.responses.size());
-        assertTrue(video.actions.isEmpty());
-        assertEquals("", video.task.historyReply("旧回答"));
-    }
-
-    @Test public void actionCountIsDiagnosticAndDoesNotBlockLegalSteps() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经完成"));
-        for (int action = 0; action < 4; action++) assertTrue(video.task.budget.tryScreenAction(0));
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(2, video.actions.size());
-        assertEquals(6, video.usedActions());
-    }
-
-    @Test public void retryPreparationsCannotSettleTheSameStepMoreThanOnce() {
-        List<ScreenFacts> frames = standardFrames();
-        // Repeated preparations model HTTP retries against one stable result page. They must
-        // not manufacture later detail/fullscreen frames or settle the same pending step twice.
-        frames.add(2, frames.get(1));
-        frames.add(2, frames.get(1));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("完成"));
-        video.retryPreparationsOnAsk = 2;
-        String reply = video.run();
-        assertEquals(state(video), "已经为您全屏播放。", reply);
-        assertEquals(1, video.task.notebook.settledCount());
-        assertEquals(2, video.actions.size());
-        assertEquals(6, video.captures);
-        assertEquals(2, video.asks);
-    }
-
-    @Test public void aSecondGoalCallOrToolOnReviewTurnCannotReplayTheSkill() {
-        List<ScreenFacts> frames = standardFrames();
-        frames.set(3, frames.get(2));
-        Device video = new Device(LoopMode.VIDEO, frames,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"));
-        assertEquals("指令已发出，没能确认结果。", video.run());
-        assertEquals(2, video.actions.size());
-        assertEquals(3, video.asks);
-        assertReadOnlyOffer(video, 2);
-        assertEquals(2, video.task.metrics.callsExecuted);
+    @Test public void nonVideoNativeCommandsHandOffSilently() {
+        for (String command : new String[]{"我想听刀郎的西海情歌", "打开文件管理"}) {
+            Device device = new Device(LoopMode.GUARDED,
+                    Collections.singletonList(launcherFacts()),
+                    call("sharjeck_execute", "text", command, "observe_after", true),
+                    answer("不应到达"));
+            device.utterance = command;
+            assertEquals("", device.run());
+            assertEquals(Collections.singletonList(command), device.sent);
+            assertEquals(1, device.asks);
+            assertEquals(0, device.waits);
+            assertFalse(device.task.review);
+        }
     }
 
     @Test public void shadowIsByteForByteBehaviorallyIdenticalToBaseline() {
@@ -1229,7 +267,6 @@ public final class LoopScenarioTest {
         assertEquals(baseline.actions, shadow.actions);
         assertEquals(baseline.sent, shadow.sent);
         assertEquals(baseline.waits, shadow.waits);
-        assertEquals(0, shadow.localCaptures);
     }
 
     @Test public void guardedSingleActionStillEntersOneReadOnlyReview() {
@@ -1239,201 +276,249 @@ public final class LoopScenarioTest {
         assertEquals("已点击", device.run());
         assertEquals(1, device.actions.size());
         assertEquals(2, device.asks);
-        assertReadOnlyOffer(device, 1);
-        assertFalse(device.offered.get(0).contains("screen_navigate"));
+        assertStableSkillReadCatalog(device);
     }
 
-    @Test public void startingFromUniqueResultsNeedsOnlyTwoDecisions() {
-        List<ScreenFacts> baselineFrames = standardFramesWithoutHome();
-        Device baseline = new Device(LoopMode.BASELINE, baselineFrames,
-                call("screen_tap", "node_id", "12"), call("screen_tap", "node_id", "7"),
-                answer("已经为您全屏播放。"));
-        Device video = new Device(LoopMode.VIDEO, standardFramesWithoutHome(),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("完成"));
-        assertEquals("已经为您全屏播放。", baseline.run());
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(3, baseline.asks);
-        assertEquals(1, video.asks);
-        assertEquals(3, baseline.captures);
-        assertEquals(3, video.captures);
-        assertEquals(Arrays.asList("F1", "F2", "F3"), baseline.uploads);
-        assertEquals(Collections.singletonList("F1"), video.uploads);
-        assertEquals(2, baseline.waits);
-        assertEquals(2, video.waits);
-        assertTrue(video.sent.isEmpty());
-        assertEquals(2, video.actions.size());
-        assertTrue(video.offered.get(0).contains("screen_navigate"));
-        assertTrue(video.offered.get(0).contains("sharjeck_execute"));
-        assertEquals(video.offered.get(0), video.offered.get(video.offered.size() - 1));
-        assertEquals(0, video.task.nativeCalls);
-    }
-
-    private static List<ScreenFacts> standardFramesWithoutHome() {
-        List<ScreenFacts> frames = standardFrames();
-        frames.remove(0);
-        return frames;
-    }
-
-    private static void assertReadOnlyOffer(Device device, int index) {
-        assertFalse(device.offered.get(index).isEmpty());
-        assertEquals(device.offered.get(0), device.offered.get(index));
-    }
-
-    private static String state(Device device) {
-        return "asks=" + device.asks + " captures=" + device.captures
-                + " waits=" + device.waits + " probes=" + device.localProbes
-                + " localCaptures=" + device.localCaptures
-                + " sent=" + device.sent + " actions=" + device.actions
-                + " uploads=" + device.uploads + " offered=" + device.offered
-                + " traces=" + device.traces;
-    }
-
-    @Test public void unknownBridgeDispatchIsNeverReplayedOrDescribedAsSuccess() {
-        Device video = new Device(LoopMode.VIDEO, standardFrames(),
+    @Test public void duplicateNativeSearchIsNotReplayedWithinOneTask() {
+        Device device = new Device(LoopMode.GUARDED,
+                Collections.singletonList(facts(node(1, "影视首页", ""))),
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经播放"));
-        video.failActionAt = 1;
-        assertEquals("没能确认指令是否发出。", video.run());
-        assertEquals(1, video.actionAttempts);
-        assertTrue(video.actions.isEmpty());
-        assertTrue(video.task.dispatchUnknown);
-        assertEquals("", video.task.historyReply("旧回答"));
-    }
-
-    @Test public void nativeDispatchInterruptionIsUnknownAndNeverRetried() {
-        Device device = new Device(LoopMode.GUARDED, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true));
-        device.failSendAt = 1;
-        TaskRunner runner = new TaskRunner(device.task, device, USER,
-                Collections.emptyMap(), new FakeVideoProfile());
-        assertEquals("没能确认指令是否发出。", runner.run());
-        assertEquals(1, device.sendAttempts);
-        assertTrue(device.task.dispatchUnknown);
-        assertEquals("", device.task.historyReply("旧回答"));
-    }
-
-    @Test public void verifiedHomeAllowsOnlyOneVerbatimSearchRetry() {
-        List<ScreenFacts> home = Arrays.asList(
-                facts(node(1, "影视首页", "")), facts(node(1, "影视首页", "")),
-                facts(node(1, "影视首页", "")));
-        Device device = new Device(LoopMode.VIDEO, home,
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
                 answer("已完成"));
-        device.retryPreparationsOnAsk = 2;
-        assertEquals("指令已发出，但没能确认结果。", device.run());
-        assertEquals(2, device.sendAttempts);
-        assertEquals(2, device.task.nativeCalls);
-        assertEquals(2, device.asks);
-        assertTrue(device.actions.isEmpty());
-        assertEquals(device.sent.get(0), device.sent.get(1));
-
-        Device changed = new Device(LoopMode.BASELINE, standardFrames(),
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("sharjeck_execute", "text", "我想看电视剧红楼梦", "observe_after", true));
-        assertEquals("指令已发出，但没能确认结果。", changed.run());
-        assertEquals(1, changed.sendAttempts);
+        device.run();
+        assertEquals(1, device.sendAttempts);
+        assertEquals(Collections.singletonList("我想看电视剧西游记"), device.sent);
     }
 
     @Test public void repeatedWakesCannotQueueDuplicateVideoSearches() {
         NativeSearchGate shared = new NativeSearchGate(() -> 0L);
-        List<ScreenFacts> home = Arrays.asList(
-                facts(node(1, "影视首页", "")), facts(node(1, "影视首页", "")),
-                facts(node(1, "影视首页", "")));
-        Device first = new Device(1L, shared, LoopMode.VIDEO, home,
+        List<ScreenFacts> home = Collections.singletonList(facts(node(1, "影视首页", "")));
+        Device first = new Device(1L, shared, LoopMode.GUARDED, home,
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
                 answer("第一轮结束"));
-        first.retryPreparationsOnAsk = 2;
-        assertEquals("指令已发出，但没能确认结果。", first.run());
-        assertEquals(2, first.sendAttempts);
-
-        Device second = new Device(2L, shared, LoopMode.VIDEO, home,
+        first.run();
+        Device second = new Device(2L, shared, LoopMode.GUARDED, home,
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
                 answer("第二轮结束"));
-        second.retryPreparationsOnAsk = 2;
-        assertEquals("指令已发出，但没能确认结果。", second.run());
-        Device third = new Device(3L, shared, LoopMode.VIDEO, home,
-                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                answer("第三轮结束"));
-        third.retryPreparationsOnAsk = 2;
-        assertEquals("指令已发出，但没能确认结果。", third.run());
-
+        second.run();
+        assertEquals(1, first.sendAttempts);
         assertEquals(0, second.sendAttempts);
-        assertEquals(0, third.sendAttempts);
-        assertEquals(2, first.task.nativeCalls);
-        assertEquals(2, second.task.nativeCalls);
-        assertEquals(2, third.task.nativeCalls);
         assertTrue(second.traces.contains("native_search_suppressed phase=INITIAL"));
-        assertTrue(second.traces.contains("native_search_suppressed phase=HOME_RETRY"));
-        assertTrue(third.traces.contains("native_search_suppressed phase=INITIAL"));
     }
 
-    @Test public void oneNoProgressStepIsSettledOnlyOnce() {
-        List<ScreenFacts> frames = Arrays.asList(
-                facts(node(1, "搜索", ""), node(12, "西游记", "电视剧")),
-                facts(node(1, "搜索", ""), node(99, "西游记", "电视剧")));
-        Device device = new Device(LoopMode.VIDEO, frames,
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("已经播放"));
+    @Test public void unknownNativeDispatchIsNeverReplayedOrDescribedAsSuccess() {
+        Device device = new Device(LoopMode.GUARDED, standardFrames(),
+                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
+                call("screen_tap", "node_id", "12"), answer("已经播放"));
+        device.failSendAt = 1;
         assertTrue(device.run().contains("没能确认"));
-        assertEquals(1, device.actions.size());
-        assertEquals(1, device.task.notebook.settledCount());
-        assertFalse(device.task.notebook.hasConsecutiveNoProgress());
+        assertEquals(1, device.sendAttempts);
+        assertTrue(device.actions.isEmpty());
+        assertTrue(device.task.dispatchUnknown);
+        assertEquals("", device.task.historyReply("旧回答"));
+    }
+
+    @Test public void unknownScreenDispatchIsNeverReplayedOrDescribedAsSuccess() {
+        Device device = new Device(LoopMode.GUARDED, standardFrames(),
+                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
+                call("screen_tap", "node_id", "12"), answer("已经播放"));
+        device.failActionAt = 1;
+        assertTrue(device.run().contains("没能确认"));
+        assertEquals(1, device.actionAttempts);
+        assertTrue(device.actions.isEmpty());
+        assertTrue(device.task.dispatchUnknown);
+        assertEquals("", device.task.historyReply("旧回答"));
     }
 
     @Test public void cancellationAtWaitSubmissionAndHttpResponseStopsLaterEffects() {
         Device waiting = videoForCancellation();
-        waiting.cancelOnWait = 2;
-        assertThrows(app.lingxi.assistant.llm.CancelToken.CancelledException.class, waiting::run);
-        assertEquals(1, waiting.actions.size());
-        assertEquals(2, waiting.asks);
+        waiting.cancelOnWait = 1;
+        assertThrows(CancelToken.CancelledException.class, waiting::run);
+        assertTrue(waiting.actions.isEmpty());
         assertEquals("", waiting.task.historyReply("旧回答"));
 
         Device submitting = videoForCancellation();
-        submitting.cancelBeforeActionAt = 2;
-        assertThrows(app.lingxi.assistant.llm.CancelToken.CancelledException.class, submitting::run);
-        assertEquals(1, submitting.actions.size());
-        assertEquals(2, submitting.asks);
+        submitting.cancelBeforeActionAt = 1;
+        assertThrows(CancelToken.CancelledException.class, submitting::run);
+        assertTrue(submitting.actions.isEmpty());
         assertEquals("", submitting.task.historyReply("旧回答"));
 
         Device responding = videoForCancellation();
         responding.cancelOnResponse = 2;
-        assertThrows(app.lingxi.assistant.llm.CancelToken.CancelledException.class, responding::run);
+        assertThrows(CancelToken.CancelledException.class, responding::run);
         assertTrue(responding.actions.isEmpty());
-        assertEquals(2, responding.asks);
         assertEquals(1, responding.sendAttempts);
         assertEquals("", responding.task.historyReply("旧回答"));
     }
 
     private static Device videoForCancellation() {
-        return new Device(LoopMode.VIDEO, standardFrames(),
+        return new Device(LoopMode.GUARDED, standardFrames(),
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"), answer("不应到达"));
+                call("screen_tap", "node_id", "12"), answer("不应到达"));
     }
 
-    @Test public void verifiedTerminalPlaybackSkipsFinalCaptureAndModelNearDeadline() {
-        ScreenFacts detail = facts(focusedNode(8, "第01集", ""),
-                node(12, "收藏", ""), node(10, "西游记", "电视剧"));
-        ScreenFacts fullscreen = facts(node(1, "退出全屏", ""),
-                node(2, "播放中", ""), node(3, "西游记", "电视剧"));
-        Device video = new Device(LoopMode.VIDEO,
-                Arrays.asList(detail, fullscreen),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
-                answer("不应到达"));
-        video.probeFrames.add(fullscreen);
-        video.nextProbeNow = 39_900L;
+    @Test public void staleUploadFrameRefreshesBeforeAnyAction() {
+        List<ScreenFacts> frames = standardFrames();
+        frames.remove(0);
+        Device device = new Device(LoopMode.GUARDED, frames,
+                call("screen_tap", "node_id", "12"), answer("已点击"));
+        device.utterance = "帮我点一下右上角";
+        device.staleCheckAt = 1;
+        assertEquals("已点击", device.run());
+        assertEquals(1, device.actions.size());
+        assertEquals(2, device.asks);
+        assertEquals(Arrays.asList("F2", "F3"), device.uploads);
+    }
 
-        assertEquals("已经为您全屏播放。", video.run());
-        assertEquals(video.traces.toString() + " actions=" + video.actions
-                + " probes=" + video.localProbes, 1, video.asks);
-        assertEquals(1, video.bodies.size());
-        assertEquals(Collections.singletonList("F1"), video.uploads);
-        assertEquals(1, video.localProbes);
-        assertEquals(39_900L, video.now);
-        assertTrue(video.task.completed);
-        assertEquals(1, video.responses.size());
+    @Test public void rejectedFirstFrameDoesNotPublishItsManualOrMarkItRead() {
+        Device device = new Device(LoopMode.GUARDED, Arrays.asList(facts(), launcherFacts(), facts()),
+                call("skill_read", "skill_id", "video"), answer("已读取"));
+        device.staleCheckAt = 1;
+        device.run();
+        assertEquals(Arrays.asList("F2", "F3"), device.uploads);
+        assertFalse(device.bodies.get(0).contains("VIDEO_MANUAL_MARKER"));
+        assertEquals(1, count(device.bodies.get(1), "VIDEO_MANUAL_MARKER"));
+        assertEquals(1, count(device.bodies.get(1), "tool_call_id"));
+    }
+
+    @Test public void openingAnotherAppNeverAutomaticallyLoadsItsManualMidTask() {
+        Device device = new Device(LoopMode.GUARDED, Arrays.asList(launcherFacts(), facts()),
+                call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
+                answer("找到了。"));
+        device.run();
+        assertEquals(2, device.bodies.size());
+        assertFalse(device.bodies.get(0).contains("VIDEO_MANUAL_MARKER"));
+        assertFalse(device.bodies.get(1).contains("VIDEO_MANUAL_MARKER"));
+        assertTrue(device.bodies.get(1).contains("6.2.14"));
+    }
+
+    @Test public void multipleReadReceiptsRetainOneBodyPerManualAndOneCommonSection() {
+        Device device = new Device(LoopMode.GUARDED, Arrays.asList(facts(), facts()),
+                calls(new ToolCall("repeat", "skill_read", Json.obj("skill_id", "video")),
+                        new ToolCall("new", "skill_read", Json.obj("skill_id", "opera"))),
+                answer("已读取"));
+        device.manuals = commonCatalog();
+        assertEquals("已读取", device.run());
+        String body = device.bodies.get(1);
+        assertEquals(1, count(body, "VIDEO_MANUAL_MARKER"));
+        assertEquals(1, count(body, "OPERA_MANUAL_MARKER"));
+        assertEquals(1, count(body, "COMMON_VIDEO_MARKER"));
+        assertEquals(3, count(body, "\"tool_call_id\""));
+        assertTrue(device.actions.isEmpty());
+        assertTrue(device.sent.isEmpty());
+        assertEquals("已读取", device.task.historyReply("已读取"));
+    }
+
+    @Test public void shortWeatherAndNewsRequestsNeverPreloadAnAppManual() {
+        for (String question : new String[]{"今天天气", "今天有什么新闻"}) {
+            Device device = new Device(LoopMode.GUARDED, Collections.singletonList(facts()),
+                    answer("已查询"));
+            device.utterance = question;
+            device.run();
+            assertEquals(question, 0, device.captures);
+            assertFalse(device.bodies.get(0).contains("VIDEO_MANUAL_MARKER"));
+            assertStableSkillReadCatalog(device);
+        }
+    }
+
+    @Test public void transientCaptureFailuresRetryWithinTheSharedBudget() {
+        Device device = new Device(LoopMode.GUARDED, standardFrames(), answer("看到了。"));
+        device.failFrame = 1;
+        device.extraFailedFrames = 2;
+        assertEquals("看到了。", device.run());
+        assertEquals(4, device.captures);
+        assertEquals(1, device.asks);
+        assertEquals(Collections.singletonList("F4"), device.uploads);
+    }
+
+    @Test public void repeatedLogicalTapIsBlockedByTheTaskNotebook() {
+        List<ScreenFacts> frames = Arrays.asList(standardFrames().get(1), standardFrames().get(1));
+        Device device = new Device(LoopMode.GUARDED, frames,
+                call("screen_tap", "node_id", "12"),
+                call("screen_tap", "node_id", "12"), answer("已停止重复操作"));
+        // A single-action request would stop at its read-only review, before the dedup gate.
+        device.utterance = "帮我找到这个节目并播放";
+        device.run();
+        assertEquals(1, device.actions.size());
+        assertEquals(3, device.asks);
+        assertTrue(device.bodies.get(2).contains("已停止重复操作"));
+    }
+
+    @Test public void mixedBatchCannotUseAStaleFrameForTheSecondScreenAction() {
+        List<ScreenFacts> frames = Arrays.asList(standardFrames().get(1), standardFrames().get(2));
+        Device device = new Device(LoopMode.GUARDED, frames,
+                calls(new ToolCall("a", "screen_tap", Json.obj("node_id", "12")),
+                        new ToolCall("b", "screen_tap", Json.obj("node_id", "7"))),
+                answer("已点击"));
+        device.utterance = "帮我点一下右上角";
+        device.run();
+        assertEquals(Collections.singletonList("screen_tap:12"), device.actions);
+        assertEquals(2, device.asks);
+        assertTrue(device.bodies.get(1).contains("未执行"));
+    }
+
+    @Test public void unverifiedApplicationVersionStillReceivesTheReferenceManual() {
+        Device device = new Device(LoopMode.GUARDED,
+                Collections.singletonList(standardFrames().get(1)), answer("看到了。"));
+        device.manuals = videoCatalog("9.9.9");
+        assertEquals("看到了。", device.run());
+        assertTrue(device.bodies.get(0).contains("VIDEO_MANUAL_MARKER"));
+        assertTrue(device.bodies.get(0).contains("未验证")
+                || device.bodies.get(0).contains("版本"));
+    }
+
+    @Test public void commonKnowledgeIsIncludedOnceAcrossMultipleManualReads() {
+        Device device = new Device(LoopMode.GUARDED,
+                Collections.singletonList(standardFrames().get(1)),
+                call("skill_read", "skill_id", "opera"), answer("看到了。"));
+        device.manuals = commonCatalog();
+        device.run();
+        assertEquals(2, device.asks);
+        assertEquals(1, count(device.bodies.get(1), "COMMON_VIDEO_MARKER"));
+        assertTrue(device.bodies.get(1).contains("OPERA_MANUAL_MARKER"));
+    }
+
+    private static void assertStableSkillReadCatalog(Device device) {
+        assertFalse(device.offered.isEmpty());
+        for (List<String> names : device.offered) {
+            assertEquals(device.offered.get(0), names);
+            assertTrue(names.contains("skill_read"));
+            assertFalse(names.contains("skill_execute"));
+        }
+    }
+
+    private static int count(String text, String needle) {
+        int count = 0;
+        int index = 0;
+        while ((index = text.indexOf(needle, index)) >= 0) {
+            count++;
+            index += needle.length();
+        }
+        return count;
+    }
+
+    private static SkillCatalog videoCatalog(String version) {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put("skills/video/SKILL.md", "---\nid: video\nname: 影视仓\n"
+                + "description: 影视搜索与播放\npackages:\n  - test.video\n"
+                + "tested_versions:\n  - 6.2.14\n---\n\nVIDEO_MANUAL_MARKER\n");
+        Map<String, String> installed = new LinkedHashMap<>();
+        installed.put("test.video", version);
+        return SkillCatalog.load(files, installed);
+    }
+
+    private static SkillCatalog commonCatalog() {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put("skills/common/video.md", "COMMON_VIDEO_MARKER\n");
+        files.put("skills/video/SKILL.md", "---\nid: video\nname: 影视仓\n"
+                + "description: 影视搜索与播放\npackages:\n  - test.video\n"
+                + "extends: common/video\n---\n\nVIDEO_MANUAL_MARKER\n");
+        files.put("skills/opera/SKILL.md", "---\nid: opera\nname: 戏曲多多\n"
+                + "description: 戏曲分类与播放\npackages:\n  - test.opera\n"
+                + "extends: common/video\n---\n\nOPERA_MANUAL_MARKER\n");
+        Map<String, String> installed = new LinkedHashMap<>();
+        installed.put("test.video", "6.2.14");
+        installed.put("test.opera", "1.0.0");
+        return SkillCatalog.load(files, installed);
     }
 }

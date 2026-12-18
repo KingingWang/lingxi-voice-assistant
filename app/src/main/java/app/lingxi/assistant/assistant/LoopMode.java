@@ -1,8 +1,8 @@
 package app.lingxi.assistant.assistant;
 
-/** Compile-time rollout level. A new level is selected only when a new task starts. */
+/** Engine diagnostics only. Manuals are available independently of the feedback mode. */
 enum LoopMode {
-    BASELINE, SHADOW, GUARDED, VIDEO;
+    BASELINE, SHADOW, GUARDED;
 
     static LoopMode parse(String value) {
         if (value == null) return BASELINE;
@@ -18,10 +18,6 @@ enum LoopMode {
     }
 
     boolean guardsActions() {
-        return this == GUARDED || this == VIDEO;
-    }
-
-    boolean offersVideoGoal() {
-        return this == VIDEO;
+        return this == GUARDED;
     }
 }

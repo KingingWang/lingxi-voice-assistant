@@ -54,20 +54,23 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("独立请求可在同一轮返回多个工具调用"));
         assertTrue(prompt.contains("依赖上一次结果的步骤等结果回来再决定"));
         assertTrue(prompt.contains("不能把“播放”“搜索”“我想看电影/电视剧”"));
-        assertTrue(prompt.contains("只有第一次仅打开影视首页"));
+        assertFalse(prompt.contains("原样补调"));
         assertTrue(prompt.contains("不得重复发起搜索"));
         assertTrue(prompt.contains("禁止猜坐标或点无关内容"));
         assertTrue(prompt.contains("黑屏、缓冲、转圈、加载中或播放错误都不能说已播放"));
         assertTrue(prompt.contains("不登录"));
         assertTrue(prompt.contains("禁止重复点击同一结果"));
         assertTrue(prompt.contains("即使没有说“全屏”"));
-        assertTrue(prompt.contains("仅当本轮数据明确标记 `video_action=navigate` 且不是只复核时"));
-        assertTrue(prompt.contains("`none/review` 不触发目标工具"));
+        assertTrue(prompt.contains("具体应用经验参考技能手册"));
+        assertTrue(prompt.contains("用 `skill_read` 读取技能完整手册"));
+        assertTrue(prompt.contains("上下文已有完整手册时不要重复读取"));
+        assertTrue(prompt.contains("可以在调用夏杰打开应用的同时读取该应用技能"));
+        assertTrue(prompt.contains("手册与最新画面冲突时以最新画面为准"));
+        assertFalse(prompt.contains("skill_execute"));
+        assertFalse(prompt.contains("video_action"));
+        assertFalse(prompt.contains("screen_navigate"));
         assertTrue(prompt.contains("即使当前正在全屏播放其他节目"));
         assertTrue(prompt.contains("搜索或详情加载中也一样"));
-        assertTrue(prompt.contains("已适配的影视仓目标工具可以在片名和类型核实后激活唯一首集"));
-        assertTrue(prompt.contains("不得把“后传、第六部、其他季或相似标题”当成目标"));
-        assertTrue(prompt.contains("点击预览画面进入全屏"));
         assertTrue(prompt.contains("普通执行窗口为一分钟"));
         assertTrue(prompt.contains("到点后程序只允许一次最多十秒的收尾请求"));
         assertTrue(prompt.contains("喜欢京剧"));
@@ -129,16 +132,84 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("我想看电视剧片名"));
     }
 
-    @Test public void operaUsesSharjeckOnlyForObservedAppLaunch() {
+    @Test public void operaContentIsOnlyNativeLaunchPlusManualGuidedScreenWork() {
         String prompt = PromptTestFiles.systemPrompt();
         assertTrue(prompt.contains("媒体内容里，夏杰只处理音乐和视频，不处理戏曲"));
-        assertTrue(prompt.contains("天气只查询当前定位"));
-        assertTrue(prompt.contains("本地内环也已经根据新画面完成分类和视频两次点击"));
         assertTrue(prompt.contains("禁止把戏曲名、搜索、选集或播放指令发给夏杰"));
-        assertTrue(prompt.contains("虽然工具声明保持完整，程序会拒绝本任务的所有新工具调用"));
-        assertFalse(prompt.contains("本轮不会提供任何工具"));
-        assertTrue(prompt.contains("不得重复点击分类、视频或全屏"));
+        assertTrue(prompt.contains("打开对应应用并设 `observe_after=true`，再按技能手册和最新画面用屏幕工具完成"));
         assertTrue(prompt.contains("最新画面无法确认时如实说明"));
+        assertFalse(prompt.contains("本轮不会提供任何工具"));
+        // App-specific procedure lives in the manual, never in the shared prompt.
+        String template = PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT);
+        assertFalse(template.contains("戏曲多多"));
+        assertFalse(template.contains("影视仓"));
+        assertFalse(template.contains("本地内环"));
+    }
+
+    @Test public void videoManualCarriesVerifiedSearchDetailAndPlaybackKnowledge() {
+        String manual = PromptTestFiles.read("skills/video/SKILL.md");
+        assertTrue(manual.contains("id: video"));
+        assertTrue(manual.contains("packages:\n  - com.huawei.himovceie"));
+        assertTrue(manual.contains("tested_versions:\n  - 6.2.14"));
+        assertTrue(manual.contains("extends: common/video"));
+        assertTrue(manual.contains("不得把“后传、第六部、其他季、相似标题”当成目标")
+                || manual.contains("“后传、第六部、其他季、相似标题”不是目标"));
+        assertTrue(manual.contains("86版、87版、1987版"));
+        assertTrue(manual.contains("点击预览窗口进入全屏"));
+        assertTrue(manual.contains("第一次点击可能只移动焦点"));
+        assertTrue(manual.contains("实际搜索词只能是片名"));
+        assertTrue(manual.contains("黑屏、缓冲、加载中都不能说已播放"));
+        assertFalse(manual.contains("skill_execute"));
+    }
+
+    @Test public void videoVersionLayersAddPageEvidenceAndOverridePlayback() {
+        String series = PromptTestFiles.read("skills/video/versions/6.x.md");
+        assertTrue(series.contains("## 页面识别方法"));
+        assertTrue(series.contains("mSearchTitle"));
+        assertTrue(series.contains("previewPlayer"));
+        assertTrue(series.contains("## 结果页滚动"));
+        String minor = PromptTestFiles.read("skills/video/versions/6.2.x.md");
+        assertTrue(minor.contains("点击空白区域关闭公告"));
+        assertTrue(minor.contains("更多接口"));
+        assertTrue(minor.contains("【进入QQ群】"));
+        String exact = PromptTestFiles.read("skills/video/versions/6.2.14.md");
+        assertTrue(exact.contains("## 详情页与播放"));
+        assertTrue(exact.contains("previewPlayerBlock"));
+        assertTrue(exact.contains("确认焦点到位后再按确定键激活"));
+        assertTrue(exact.contains("用户指定了集数时只选择指定集"));
+        assertTrue(exact.contains("播放指令已发出，请稍等"));
+        assertTrue(exact.contains("《红楼梦》《西游记》"));
+        assertTrue(exact.contains("## 成功判断标准"));
+    }
+
+    @Test public void operaManualCarriesVerifiedCategoriesAndNativeBoundary() {
+        String manual = PromptTestFiles.read("skills/opera/SKILL.md");
+        assertTrue(manual.contains("id: opera"));
+        assertTrue(manual.contains("packages:\n  - com.duoduo.opreatv"));
+        assertTrue(manual.contains("extends: common/video"));
+        assertFalse(manual.contains("tested_versions"));
+        for (String category : new String[]{"河南坠子", "黄梅戏", "京剧", "越剧",
+                "川剧", "评剧", "秦腔", "粤剧", "豫剧", "二人转"}) {
+            assertTrue("manual missing category: " + category, manual.contains(category));
+        }
+        assertTrue(manual.contains("只允许用夏杰执行“打开戏曲多多”"));
+        assertTrue(manual.contains("禁止把戏曲名、搜索、选集或播放指令发给夏杰"));
+        assertTrue(manual.contains("选中状态且页面内容发生变化"));
+        assertTrue(manual.contains("选段/唱段/专辑/演唱会"));
+        assertTrue(manual.contains("只打开首页、只点分类、只看到详情、黑屏、缓冲或加载中都不能说成功"));
+        assertFalse(manual.contains("skill_execute"));
+    }
+
+    @Test public void commonVideoManualIsSharedKnowledgeWithoutAppIdentity() {
+        String common = PromptTestFiles.read("skills/common/video.md");
+        assertTrue(common.contains("## 播放成功判断"));
+        assertTrue(common.contains("第一次点击可能只是移动焦点"));
+        assertTrue(common.contains("播放器画面只能证明布局"));
+        assertTrue(common.contains("同一搜索、同一结果、同一集不重复点击"));
+        assertFalse(common.contains("com.huawei.himovceie"));
+        assertFalse(common.contains("com.duoduo.opreatv"));
+        assertFalse(common.contains("影视仓"));
+        assertFalse(common.contains("戏曲多多"));
     }
 
     @Test public void directInformationToolsReturnTextWithoutProcessTalk() {
@@ -166,6 +237,8 @@ public final class AssistantPromptTest {
         assertFalse(prompt.contains("本轮不会提供任何工具"));
         assertFalse(prompt.contains("同一任务最多调用两次"));
         assertFalse(prompt.contains("提供了导航就必须调用"));
+        assertFalse(prompt.contains("skill_execute"));
+        assertFalse(prompt.contains("video_action"));
     }
 
     @Test public void dynamicSectionsAreRenderedExactlyOnce() {
@@ -208,11 +281,14 @@ public final class AssistantPromptTest {
     @Test public void dualLoopPromptFragmentsAreOptionalBoundedAndKeepAllPlaceholders() {
         String base = PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT);
         String guarded = PromptTestFiles.read("prompts/loop_guarded.md");
-        String video = PromptTestFiles.read("prompts/loop_video.md");
+        String skills = PromptTestFiles.read("prompts/loop_skills.md");
         assertFalse(base.contains("本地执行证据"));
-        assertFalse(guarded.contains("screen_navigate"));
-        assertTrue(video.contains("screen_navigate"));
-        String combined = base + "\n" + guarded + "\n" + video;
+        assertFalse(guarded.contains("skill_read"));
+        assertTrue(skills.contains("skill_read"));
+        assertTrue(skills.contains("精确版本手册 > 版本系列手册 > 应用通用手册 > 公共经验"));
+        assertTrue(skills.contains("不产生屏幕动作"));
+        assertFalse(skills.contains("skill_execute"));
+        String combined = base + "\n" + guarded + "\n" + skills;
         assertTrue(combined.length() < 20_000);
         String rendered = AssistantPrompt.build(combined,
                 PromptTestFiles.read(PromptAssets.SHARJECK_CAPABILITIES), "应用", "记忆");

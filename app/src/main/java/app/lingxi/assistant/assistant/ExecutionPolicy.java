@@ -70,6 +70,9 @@ final class ExecutionPolicy {
     static boolean validArgs(ToolCall call, Map<String, Object> schema) {
         Map<String, Object> args = call.getArguments();
         if (!validObject(args, schema, 0)) return false;
+        if (ManualContext.TOOL.equals(call.getName())) {
+            return call.argumentString("skill_id").matches("[a-z0-9][a-z0-9_-]{0,31}");
+        }
         if ("screen_tap".equals(call.getName())) {
             if (!(args.containsKey("node_id") ? args.size() == 1
                     : args.size() == 2 && args.containsKey("x") && args.containsKey("y"))) {

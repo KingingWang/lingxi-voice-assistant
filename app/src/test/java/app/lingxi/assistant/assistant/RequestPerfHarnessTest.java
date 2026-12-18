@@ -23,14 +23,15 @@ import app.lingxi.assistant.llm.ToolCall;
 import app.lingxi.assistant.llm.ToolSpec;
 import app.lingxi.assistant.screen.NodeIndex;
 import app.lingxi.assistant.screen.ScreenFacts;
+import app.lingxi.assistant.skills.SkillCatalog;
 import app.lingxi.assistant.util.Json;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 /**
- * Reproducible synthetic measurements. This source deliberately uses a dynamic Port proxy
- * so the exact same fixture also runs on the pre-stability baseline revision. It does not
- * claim provider token/cache measurements or device timing.
+ * Reproducible synthetic measurements, not provider token/cache measurements or device timing.
+ * Historical runs used the old video-only tool; compare the target and action sequence too.
  */
 public final class RequestPerfHarnessTest {
     @Test public void printComparableSyntheticMeasurements() {
@@ -39,13 +40,17 @@ public final class RequestPerfHarnessTest {
                 call("weather_query", "day", "today"), answer("今天有雨，出门带伞。"));
         implicit.run("出门要不要带伞");
 
-        Harness video = new Harness("video_fullscreen", LoopMode.VIDEO,
+        Harness video = new Harness("video_fullscreen", LoopMode.GUARDED,
                 standardFrames(), 0,
                 call("sharjeck_execute", "text", "我想看电视剧西游记", "observe_after", true),
-                call("screen_navigate", "goal", "PLAY_FULLSCREEN", "title", "西游记",
-                        "content_type", "TV_SERIES"),
+                call("screen_tap", "node_id", "12"),
+                call("screen_tap", "node_id", "7"),
                 answer("已经为您全屏播放。"), answer("不应到达"));
         video.run("帮我找电视剧《西游记》，全屏播放");
+        assertEquals("已经为您全屏播放。", video.reply);
+        assertEquals(Collections.singletonList("我想看电视剧西游记"), video.sent);
+        assertEquals(2, video.actions);
+        assertEquals(4, video.requests);
 
         Harness simple = new Harness("simple_weather", LoopMode.BASELINE,
                 Collections.<ScreenFacts>emptyList(), 0, answer("测试市今天晴。"));
@@ -104,6 +109,7 @@ public final class RequestPerfHarnessTest {
         final List<String> bodies = new ArrayList<>();
         final List<byte[]> toolBytes = new ArrayList<>();
         final List<String> sent = new ArrayList<>();
+        final SkillCatalog manuals = videoCatalog();
         int now, requests, captures, observed = -1, actions, weatherCalls, waits;
         String reply = "";
 
@@ -124,8 +130,7 @@ public final class RequestPerfHarnessTest {
             TaskRunner.Port port = (TaskRunner.Port) Proxy.newProxyInstance(
                     TaskRunner.Port.class.getClassLoader(),
                     new Class<?>[]{TaskRunner.Port.class}, this);
-            reply = new TaskRunner(task, port, user, Collections.<String, String>emptyMap(),
-                    new FakeVideoProfile(false)).run();
+            reply = new TaskRunner(task, port, user, Collections.<String, String>emptyMap()).run();
             assertFalse(name, reply.isEmpty());
             report();
         }
@@ -140,11 +145,10 @@ public final class RequestPerfHarnessTest {
                 return initial;
             }
             if ("discover".equals(methodName)) return Collections.emptyMap();
+            if ("manuals".equals(methodName)) return manuals;
             if ("ask".equals(methodName)) return ask((ChatClient.RequestSource) args[0]);
             if ("observe".equals(methodName)) return observe();
             if ("currentFacts".equals(methodName)) return currentFacts();
-            if ("captureFacts".equals(methodName)) return captureFacts();
-            if ("probeFacts".equals(methodName)) return currentFacts();
             if ("weather".equals(methodName)) {
                 weatherCalls++;
                 return "测试市今天晴，最高8℃，最低1℃。";
@@ -173,12 +177,6 @@ public final class RequestPerfHarnessTest {
             if ("remainingMs".equals(methodName)) return task.remaining();
             if ("markBeforeAction".equals(methodName)) return 0L;
             if ("usesExternalFinalizer".equals(methodName)) return false;
-            if ("extend".equals(methodName)) {
-                try {
-                    task.budget.getClass().getDeclaredMethod("extendForVideo").invoke(task.budget);
-                } catch (NoSuchMethodException ignored) { }
-                return null;
-            }
             if ("toString".equals(methodName)) return name;
             if ("hashCode".equals(methodName)) return System.identityHashCode(this);
             if ("equals".equals(methodName)) return proxy == args[0];
@@ -219,11 +217,6 @@ public final class RequestPerfHarnessTest {
         private ScreenFacts currentFacts() {
             return observed < 0 || frames.isEmpty() ? null
                     : frames.get(Math.min(observed, frames.size() - 1));
-        }
-
-        private ScreenFacts captureFacts() {
-            observed = ++captures - 1;
-            return currentFacts();
         }
 
         private RuntimeException captureFailure() {
@@ -269,5 +262,15 @@ public final class RequestPerfHarnessTest {
             result.put("toolSetChanges", toolChanges);
             System.out.println("LINGXI_PERF " + Json.write(result));
         }
+    }
+
+    private static SkillCatalog videoCatalog() {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put("skills/video/SKILL.md", "---\nid: video\nname: 影视仓\n"
+                + "description: 影视搜索与播放\npackages:\n  - test.video\n"
+                + "tested_versions:\n  - 6.2.14\n---\n\nVIDEO_MANUAL_MARKER\n");
+        Map<String, String> installed = new LinkedHashMap<>();
+        installed.put("test.video", "6.2.14");
+        return SkillCatalog.load(files, installed);
     }
 }

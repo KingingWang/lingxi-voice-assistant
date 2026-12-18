@@ -20,7 +20,7 @@ import app.lingxi.assistant.net.TinyHttpServer;
 import app.lingxi.assistant.screen.FrameCaptureException;
 import app.lingxi.assistant.screen.NodeIndex;
 import app.lingxi.assistant.screen.ScreenFacts;
-import app.lingxi.assistant.screen.ScreenSafety;
+import app.lingxi.assistant.skills.SkillCatalog;
 import app.lingxi.assistant.util.Json;
 
 import static org.junit.Assert.*;
@@ -34,32 +34,32 @@ public class TaskRunnerTest {
         final List<List<String>> offered = new ArrayList<>();
         final List<String> events = new ArrayList<>();
         int screens, actions, saves, requests, discovery;
-        int probes;
         int weatherCalls, newsCalls;
         IOException weatherError, newsError;
         int failFrame, revokeFrame;
         int failFrameCount = 1;
         int transientFrameFailure;
-        int blockedProbes;
         ChatResponse response, followUp;
         final List<ChatResponse> sequence = new ArrayList<>();
         boolean repeat, late;
         long now;
         List<Map<String, Object>> lastMessages;
         final List<ScreenFacts> factFrames = new ArrayList<>();
-        final List<ScreenFacts> probeFrames = new ArrayList<>();
+        SkillCatalog manuals = SkillCatalog.empty();
 
         Device(boolean configured) {
             this(configured, configured);
         }
 
         Device(boolean configured, boolean screen) {
+            this(configured, screen, LoopMode.BASELINE);
+        }
+
+        Device(boolean configured, boolean screen, LoopMode mode) {
             AppSettings.Snapshot config = new AppSettings.Snapshot(configured
                     ? Json.obj("api_base_url", "https://example.org", "api_key", "test",
                             "screen_all_requests", screen) : Json.obj());
-            // These are the original single-step contract tests. Mode-specific coverage
-            // lives in LoopScenarioTest, so a VIDEO build must not rewrite their fixture.
-            task = new TaskSession(1L, config, () -> now, LoopMode.BASELINE);
+            task = new TaskSession(1L, config, () -> now, mode);
             task.budget = new TaskBudget(0);
         }
 
@@ -68,6 +68,7 @@ public class TaskRunnerTest {
                     PromptTestFiles.read(DirectCommandWhitelist.ASSET))).run();
         }
 
+        @Override public SkillCatalog manuals() { return manuals; }
         @Override public boolean send(String command) { sent.add(command); return true; }
         @Override public boolean sendForVisualTask(String command) {
             visualSent.add(command);
@@ -120,26 +121,9 @@ public class TaskRunnerTest {
             events.add(retainBinding ? "releaseImage" : "clear");
         }
         @Override public String act(ToolCall call) { events.add("act"); actions++; return "已点击"; }
-        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
+        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts() {
             if (factFrames.isEmpty()) return null;
             return factFrames.get(Math.min(screens - 1, factFrames.size() - 1));
-        }
-        @Override public app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
-            if (blockedProbes > 0) {
-                blockedProbes--;
-                throw new ScreenSafety.ScreenSafetyException("blocked");
-            }
-            List<ScreenFacts> frames = probeFrames.isEmpty() ? factFrames : probeFrames;
-            if (frames.isEmpty()) return null;
-            if (!probeFrames.isEmpty()) {
-                return frames.get(Math.min(probes++, frames.size() - 1));
-            }
-            return frames.get(Math.min(screens, frames.size() - 1));
-        }
-        @Override public app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
-            screens++;
-            return factFrames.isEmpty() ? null
-                    : factFrames.get(Math.min(screens - 1, factFrames.size() - 1));
         }
         @Override public int usedActions() { return actions; }
         @Override public long remainingMs() { return 30_000L - actions * 500L; }
@@ -300,11 +284,19 @@ public class TaskRunnerTest {
         assertEquals(Collections.singletonList("请帮我打开戏曲多多"), unconfigured.sent);
     }
 
-    @Test public void operaLaunchIsObservedThenCategoryAndVideoUseScreenTools() {
-        Device device = new Device(true);
+    @Test public void operaLaunchIsModelDirectedAndReviewUsesFreshFrames() {
+        Device device = new Device(true, true, LoopMode.GUARDED);
+        device.manuals = operaCatalog();
+        device.factFrames.add(operaHome());
         device.factFrames.add(operaHome());
         device.factFrames.add(operaVideos());
         device.factFrames.add(operaPlaying());
+        device.sequence.add(calls(
+                new ToolCall("launch", "sharjeck_execute", Json.obj(
+                        "text", "打开戏曲多多", "observe_after", true)),
+                new ToolCall("read", "skill_read", Json.obj("skill_id", "opera"))));
+        device.sequence.add(call("screen_tap", "node_id", "1"));
+        device.sequence.add(call("screen_tap", "node_id", "3"));
         device.sequence.add(new ChatResponse("已经开始播放河南坠子。",
                 Collections.emptyList(), "stop"));
 
@@ -312,98 +304,56 @@ public class TaskRunnerTest {
         assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
         assertEquals(Collections.singletonList("打开戏曲多多"), device.visualSent);
         assertEquals(2, device.actions);
-        assertEquals(1, device.requests);
+        assertEquals(4, device.requests);
         assertTrue(device.events.contains("wait3000"));
-        assertTrue(device.events.contains("wait1800"));
-        assertTrue(device.offered.get(0).contains("sharjeck_execute"));
-        assertTrue(device.offered.get(0).contains("screen_tap"));
-        assertTrue(device.offered.get(0).contains("memory_save"));
-        assertTrue(device.bodies.get(0).contains("frame-3"));
+        for (List<String> tools : device.offered) {
+            assertTrue(tools.contains("sharjeck_execute"));
+            assertTrue(tools.contains("screen_tap"));
+            assertTrue(tools.contains("memory_save"));
+            assertTrue(tools.contains("skill_read"));
+            assertFalse(tools.contains("skill_execute"));
+        }
+        assertTrue(device.bodies.get(3).contains("frame-4"));
+        assertTrue(device.bodies.get(1).contains("OPERA_MANUAL_MARKER"));
     }
 
-    @Test public void operaNeverDelegatesSearchOrPlaybackToSharjeck() {
+    @Test public void readingAManualNeverAuthorizesAnUnrequestedOrNegatedLaunch() {
+        for (String user : new String[]{"不要打开戏曲多多", "别打开戏曲多多播放豫剧", "河南坠子"}) {
+            Device device = new Device(true);
+            device.manuals = operaCatalog();
+            device.response = calls(
+                    new ToolCall("read", "skill_read", Json.obj("skill_id", "opera")),
+                    new ToolCall("launch", "sharjeck_execute", Json.obj("text", "打开戏曲多多")));
+            device.run(user);
+            assertTrue(user, device.sent.isEmpty());
+        }
+        Device noVisual = new Device(true, false);
+        noVisual.response = call("sharjeck_execute", "text", "打开戏曲多多");
+        noVisual.run("我想听河南坠子");
+        assertTrue(noVisual.sent.isEmpty());
+    }
+
+    @Test public void operaPlaybackCommandIsNotDelegatedToNative() {
         Device device = new Device(true);
-        device.factFrames.add(operaHome());
-        device.factFrames.add(operaVideos());
-        device.factFrames.add(operaPlaying());
-        device.sequence.add(call("sharjeck_execute", "text", "播放河南坠子",
-                "observe_after", true));
+        device.manuals = operaCatalog();
+        device.response = call("sharjeck_execute", "text", "播放河南坠子",
+                "observe_after", true);
 
         String reply = device.run("我想听河南坠子");
-        assertTrue(reply, reply.contains("还没确认播放") || reply.contains("没能确认"));
-        assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
-        assertEquals(2, device.actions);
+        assertTrue(reply, reply.contains("不能") || reply.contains("没能"));
+        assertTrue(device.sent.isEmpty());
+        assertEquals(0, device.actions);
+    }
+
+    @Test public void unsupportedOperaCategoryIsAModelDecisionNotALocalBlock() {
+        Device device = new Device(true);
+        device.response = new ChatResponse("这个分类还没有适配。",
+                Collections.emptyList(), "stop");
+        assertEquals("这个分类还没有适配。", device.run("我想听昆曲"));
+        assertTrue(device.sent.isEmpty());
+        assertEquals(0, device.actions);
         assertEquals(1, device.requests);
-        assertTrue(device.offered.get(0).contains("sharjeck_execute"));
-        assertTrue(device.offered.get(0).contains("screen_tap"));
         assertTrue(device.task.completed);
-        assertEquals(ConversationHistory.Source.ACTION_RECEIPT,
-                device.task.historySource());
-    }
-
-    @Test public void operaRetriesTransientColdStartCaptureFailure() {
-        Device device = new Device(true);
-        device.failFrame = 1;
-        device.factFrames.add(operaHome());
-        device.factFrames.add(operaHome());
-        device.factFrames.add(operaVideos());
-        device.factFrames.add(operaPlaying());
-        device.sequence.add(new ChatResponse("已经开始播放河南坠子。",
-                Collections.emptyList(), "stop"));
-
-        assertEquals("已经开始播放河南坠子。", device.run("我想听河南坠子"));
-        assertEquals(2, device.actions);
-        assertEquals(1, device.requests);
-        assertTrue(device.events.contains("wait250"));
-    }
-
-    @Test public void operaWaitsForTransientSensitiveStartupWithoutCapturingIt() {
-        Device device = new Device(true);
-        device.blockedProbes = 1;
-        device.factFrames.add(operaHome());
-        device.factFrames.add(operaVideos());
-        device.factFrames.add(operaPlaying());
-        device.sequence.add(new ChatResponse("已经开始播放河南坠子。",
-                Collections.emptyList(), "stop"));
-
-        assertEquals("已经开始播放河南坠子。", device.run("我想听河南坠子"));
-        assertEquals(2, device.actions);
-        assertEquals(3, device.screens);
-        assertTrue(device.events.indexOf("wait250") < device.events.indexOf("frame1"));
-    }
-
-    @Test public void operaCannotClaimPlaybackAfterOnlyLaunchOrCategorySelection() {
-        Device launchOnly = new Device(true);
-        launchOnly.sequence.add(new ChatResponse("已经播放河南坠子。",
-                Collections.emptyList(), "stop"));
-        String reply = launchOnly.run("我想听河南坠子");
-        assertTrue(reply.contains("没能完成") || reply.contains("还没")
-                || reply.contains("请再试一次") || reply.contains("请稍后"));
-        assertEquals(0, launchOnly.actions);
-        assertFalse(launchOnly.task.completed);
-
-        Device categoryOnly = new Device(true);
-        categoryOnly.factFrames.add(operaHome());
-        String categoryReply = categoryOnly.run("我想听河南坠子");
-        assertTrue(categoryReply.contains("没能确认") || categoryReply.contains("请再试一次"));
-        assertEquals(1, categoryOnly.actions);
-        assertFalse(categoryOnly.task.completed);
-    }
-
-    @Test public void unsupportedOperaCategoryStopsBeforeLaunchAndNeverClaimsTwoActions() {
-        for (String request : new String[]{"我想听昆曲", "我想听戏曲"}) {
-            Device device = new Device(true);
-            device.sequence.add(new ChatResponse("已经开始播放。",
-                    Collections.emptyList(), "stop"));
-
-            String reply = device.run(request);
-
-            assertTrue(reply.contains("还没有适配"));
-            assertTrue(device.sent.isEmpty());
-            assertEquals(0, device.actions);
-            assertEquals(0, device.requests);
-            assertFalse(device.task.completed);
-        }
     }
 
     private static ScreenFacts operaHome() {
@@ -419,7 +369,7 @@ public class TaskRunnerTest {
         nodes.add(new NodeIndex.Node(0, "退出全屏", "", true,
                 60, 40, 260, 140));
         return ScreenFacts.from(new NodeIndex(nodes, true, false, new ArrayList<int[]>(),
-                -1, false, false, true), OperaSkill.PACKAGE, 9, 1920, 1200);
+                -1, false, false, true), "com.duoduo.opreatv", 9, 1920, 1200);
     }
 
     private static ScreenFacts operaPage(boolean selected) {
@@ -435,7 +385,21 @@ public class TaskRunnerTest {
                     60, 219, 510, 557));
         }
         return ScreenFacts.from(new NodeIndex(nodes, true, false, new ArrayList<int[]>()),
-                OperaSkill.PACKAGE, 7, 1920, 1200);
+                "com.duoduo.opreatv", 7, 1920, 1200);
+    }
+
+    private static SkillCatalog operaCatalog() {
+        Map<String, String> files = new java.util.LinkedHashMap<>();
+        files.put("skills/opera/SKILL.md", "---\nid: opera\nname: 戏曲多多\n"
+                + "description: 戏曲分类与播放\npackages:\n  - com.duoduo.opreatv\n---\n\n"
+                + "OPERA_MANUAL_MARKER\n");
+        Map<String, String> installed = new java.util.LinkedHashMap<>();
+        installed.put("com.duoduo.opreatv", "1.0.0");
+        return SkillCatalog.load(files, installed);
+    }
+
+    private static ChatResponse calls(ToolCall... calls) {
+        return new ChatResponse("", java.util.Arrays.asList(calls), "tool_calls");
     }
 
     @Test public void fallbackCannotStoreAnImageOrStaleScreenNode() {
@@ -518,8 +482,7 @@ public class TaskRunnerTest {
             assertEquals(Collections.singletonList("打开日历"), nativeOnly.sent);
             Device opera = new Device(configured);
             opera.run("我想听豫剧");
-            assertEquals(configured ? Collections.singletonList("打开戏曲多多")
-                    : Collections.emptyList(), opera.sent);
+            assertTrue(opera.sent.isEmpty());
         }
     }
 
@@ -527,8 +490,9 @@ public class TaskRunnerTest {
         Device device = new Device(true, false);
         device.response = call("screen_key", "key", "enter");
         device.run("点一下屏幕");
-        assertEquals(Json.write(device.initial("点一下屏幕")), device.bodies.get(0));
+        assertTextOnlyRequest(device.bodies.get(0), device.lastMessages);
         assertFalse(device.offered.get(0).toString().contains("screen_"));
+        assertTrue(device.offered.get(0).contains("skill_read"));
         assertEquals(0, device.screens + device.actions);
         assertTrue(device.sent.isEmpty());
         assertFalse(device.task.completed);
@@ -553,7 +517,7 @@ public class TaskRunnerTest {
     private static void assertSingleFrame(String body, List<Map<String, Object>> prefix, int frame) {
         List<?> messages = (List<?>) Json.parse(body);
         assertEquals(prefix.size() + 1, messages.size());
-        assertEquals(prefix, messages.subList(0, prefix.size()));
+        assertPrefixAllowsSkillDirectory(prefix, messages.subList(0, prefix.size()));
         assertEquals(1, body.split("data:image/", -1).length - 1);
         Map<?, ?> tail = (Map<?, ?>) messages.get(prefix.size());
         assertEquals("user", tail.get("role"));
@@ -565,9 +529,20 @@ public class TaskRunnerTest {
 
     private static void assertTextOnlyRequest(String body, List<Map<String, Object>> prefix) {
         List<?> messages = (List<?>) Json.parse(body);
-        assertEquals(prefix, messages);
+        assertPrefixAllowsSkillDirectory(prefix, messages);
         assertEquals(0, body.split("image_url", -1).length - 1);
         assertEquals(0, body.split("data:image/", -1).length - 1);
+    }
+
+    private static void assertPrefixAllowsSkillDirectory(List<Map<String, Object>> expected,
+                                                         List<?> actual) {
+        assertEquals(expected.size(), actual.size());
+        Map<?, ?> expectedSystem = expected.get(0);
+        Map<?, ?> actualSystem = (Map<?, ?>) actual.get(0);
+        assertEquals("system", actualSystem.get("role"));
+        assertTrue(String.valueOf(actualSystem.get("content"))
+                .contains(String.valueOf(expectedSystem.get("content"))));
+        assertEquals(expected.subList(1, expected.size()), actual.subList(1, actual.size()));
     }
 
     @Test public void httpRetriesRebuildTheFrameAndCannotReuseFailedAttemptData() throws IOException {
@@ -663,8 +638,8 @@ public class TaskRunnerTest {
             assertFalse(device.bodies.get(0).contains("node-1"));
             assertFalse(device.bodies.get(0).contains("action_hint"));
             assertTrue(device.bodies.get(0).contains("本轮截图不可用，不得声称已看到最新画面。"));
-            assertEquals(device.initial("今天星期几"), device.lastMessages.subList(0,
-                    device.initial("今天星期几").size()));
+            assertPrefixAllowsSkillDirectory(device.initial("今天星期几"),
+                    device.lastMessages.subList(0, device.initial("今天星期几").size()));
             assertTrue(device.offered.get(0).contains("screen_tap"));
             assertTrue(device.offered.get(0).contains("sharjeck_execute"));
             assertTrue(device.offered.get(0).contains("memory_save"));

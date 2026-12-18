@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -23,6 +24,7 @@ import app.lingxi.assistant.feedback.FeedbackView;
 import app.lingxi.assistant.feedback.SubtitlePolicy;
 import app.lingxi.assistant.llm.ChatClient;
 import app.lingxi.assistant.mcp.McpConfig;
+import app.lingxi.assistant.skills.SkillCatalog;
 import app.lingxi.assistant.util.Json;
 import app.lingxi.assistant.wake.WakeService;
 
@@ -61,6 +63,8 @@ public final class SettingsView extends ScrollView {
     private final Button clearKeyButton;
     private final Button validateButton;
     private final CheckBox screenEnabledBox;
+    private final LinearLayout skillsContainer;
+    private final Map<String, CheckBox> skillBoxes = new LinkedHashMap<>();
     private final CheckBox feedbackEnabledBox;
     private final CheckBox feedbackStatusBox;
     private final CheckBox feedbackSubtitlesBox;
@@ -146,6 +150,13 @@ public final class SettingsView extends ScrollView {
         accessibilityButton.setOnClickListener(v ->
                 context.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         content.addView(accessibilityButton, TvUi.fillMargin(context, 8));
+
+        content.addView(TvUi.section(context, "应用技能"));
+        content.addView(TvUi.text(context,
+                context.getString(app.lingxi.assistant.R.string.skill_note),
+                16f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 8));
+        skillsContainer = TvUi.column(context);
+        content.addView(skillsContainer, TvUi.fillMargin(context, 12));
 
         content.addView(TvUi.section(context, "语音反馈"));
         feedbackEnabledBox = feedbackCheckBox(context,
@@ -270,6 +281,7 @@ public final class SettingsView extends ScrollView {
                 ? "API Key" : "API Key（已保存，留空表示不修改）");
         clearKeyRequested = false;
         screenEnabledBox.setChecked(settings.isScreenEnabled());
+        rebuildSkills();
         refreshFeedback();
         Map<String, String> favorites = settings.getFavorites();
         int index = 0;
@@ -294,6 +306,87 @@ public final class SettingsView extends ScrollView {
 
     public void focusFirst() {
         baseUrlInput.requestFocus();
+    }
+
+    /** Rebuilds the dynamic skill list from the installed catalog; one toggle per skill id. */
+    private void rebuildSkills() {
+        Context context = getContext();
+        skillsContainer.removeAllViews();
+        skillBoxes.clear();
+        List<SkillCatalog.Entry> entries = SkillCatalog.installed(context).entries();
+        if (entries.isEmpty()) {
+            skillsContainer.addView(TvUi.text(context,
+                    context.getString(app.lingxi.assistant.R.string.skill_empty),
+                    18f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 8));
+            return;
+        }
+        String lastId = null;
+        for (SkillCatalog.Entry entry : entries) {
+            String id = AppSettings.skillId(entry.id);
+            if (!id.equals(lastId)) {
+                lastId = id;
+                CheckBox box = feedbackCheckBox(context, entry.name);
+                box.setChecked(settings.isSkillEnabled(entry.id));
+                TextView state = TvUi.text(context, "", 16f, TvUi.COLOR_MUTED);
+                updateSkillState(state, box.isChecked());
+                box.setOnCheckedChangeListener((button, checked) -> updateSkillState(state, checked));
+                skillBoxes.put(id, box);
+                skillsContainer.addView(box, TvUi.fillMargin(context, 4));
+                skillsContainer.addView(state, TvUi.fillMargin(context, 4));
+            }
+            skillsContainer.addView(TvUi.text(context, entry.summary() + "\n" + entry.packageName,
+                    16f, TvUi.COLOR_MUTED),
+                    TvUi.fillMargin(context, 4));
+            Button manual = TvUi.button(context,
+                    context.getString(app.lingxi.assistant.R.string.skill_view_manual));
+            manual.setOnClickListener(v -> showManual(entry));
+            skillsContainer.addView(manual, TvUi.fillMargin(context, 8));
+        }
+    }
+
+    private void updateSkillState(TextView state, boolean enabled) {
+        Context context = getContext();
+        state.setText(context.getString(enabled
+                ? app.lingxi.assistant.R.string.skill_enabled
+                : app.lingxi.assistant.R.string.skill_disabled));
+        state.setTextColor(enabled ? TvUi.COLOR_OK : TvUi.COLOR_WARN);
+    }
+
+    /** Reading a manual is knowledge only: a secure, remote-scrollable dialog, no app action. */
+    private void showManual(SkillCatalog.Entry entry) {
+        Context context = getContext();
+        ScrollView scroll = new ScrollView(context);
+        scroll.setFillViewport(true);
+        scroll.setFocusable(true);
+        TextView body = TvUi.text(context, entry.manual(), 18f, TvUi.COLOR_TEXT);
+        int pad = TvUi.dp(context, 16);
+        body.setPadding(pad, pad, pad, pad);
+        scroll.addView(body, new ScrollView.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        LinearLayout panel = TvUi.column(context);
+        panel.setBackgroundColor(TvUi.COLOR_BG);
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, 0, 1f));
+        Button close = TvUi.button(context,
+                context.getString(app.lingxi.assistant.R.string.skill_manual_close));
+        panel.addView(close, TvUi.fillMargin(context, 8));
+        AlertDialog dialog = new AlertDialog.Builder(context)
+                .setTitle(context.getString(
+                        app.lingxi.assistant.R.string.skill_manual_title, entry.name))
+                .setView(panel)
+                .setCancelable(true)
+                .create();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE,
+                    WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        close.setOnClickListener(v -> dialog.dismiss());
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout(LayoutParams.MATCH_PARENT,
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.85f));
+        }
+        scroll.requestFocus();
     }
 
     private CheckBox feedbackCheckBox(Context context, String label) {
@@ -428,6 +521,10 @@ public final class SettingsView extends ScrollView {
             return;
         }
         final boolean screenEnabled = screenEnabledBox.isChecked();
+        final Map<String, Boolean> skillToggles = new LinkedHashMap<>();
+        for (Map.Entry<String, CheckBox> toggle : skillBoxes.entrySet()) {
+            skillToggles.put(toggle.getKey(), toggle.getValue().isChecked());
+        }
         String error = AppSettings.validationError(baseUrl, apiKey, model, mcpJson, favorites);
         if (!error.isEmpty()) {
             status(error, TvUi.COLOR_DANGER);
@@ -438,7 +535,8 @@ public final class SettingsView extends ScrollView {
         // AppSettings.save commits synchronously; keep the main thread free on slow storage.
         new Thread(() -> {
             final boolean saved = settings.save(
-                    baseUrl, apiKey, model, mcpJson, screenEnabled, favorites);
+                    baseUrl, apiKey, model, mcpJson, screenEnabled,
+                    skillToggles, favorites);
             mainHandler.post(() -> {
                 saveButton.setEnabled(true);
                 if (saved) {

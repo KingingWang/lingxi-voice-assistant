@@ -1,8 +1,15 @@
 # 灵犀 AI 双环执行引擎 · 实施与验收方案
 
-**状态：A～D 已实现；请求稳定性升级已接入全部模式；真机与真实模型仍须按清单验收。** 适用 SK-L1002 / Android 9 / Root 固定命令桥。正式构建默认 `BASELINE`；`VIDEO` 测试构建只在 `com.huawei.himovceie 6.2.14 (versionCode 200)` 精确匹配时启用适配器，其他应用和版本仍不放行。本文中旧的 20/40 秒、8 轮、单工具、动作/MCP 次数配额和“复核轮空工具”均为历史基线，已被 [AI_REQUEST_STABILITY.md](AI_REQUEST_STABILITY.md) 覆盖；安全、取消、页面证据和版本门不变。实现记录见[第 13 节](#implementation)，最新验收见第 14 节。
-
-**交接入口：** 先读 [AI 请求稳定性合同](AI_REQUEST_STABILITY.md)，再看[第一条回放](#replay)和[实现交付](#implementation)、[执行契约](#contract)和[帧交接](#frames)；验收者按[测试矩阵](#tests)、[设备放行](#device)和第 14 节回填结果。不依赖之前的聊天记录。
+> **历史文档（2026-12-18 起）：** 本文描述的 Java 双环自动操作引擎已整体移除，
+> 包括 `VideoSkill`/`OperaSkill`/`GoalExecutor`/`SkillRegistry`/`VideoProfiles`、
+> 确定性外环、首页自动补搜、`skill_execute`/`screen_navigate` 工具和 `VIDEO` 编译模式。
+> 应用操作现在全部由模型按 Markdown 技能手册和最新截图自主决定，通过标准工具执行；
+> 现行架构、贡献指南与验收见 [应用技能（使用手册）](APP_SKILLS.md)。
+> 本文保留为历史设计与证据记录：第 13 节的真机验证（2026-12-16～17）证明的是旧引擎，
+> 不能当作当前手册架构的验收结果。仍然有效的通用合同（固定工具目录、末尾新图、
+> 多调用、60 秒执行 + 10 秒收尾、取消与安全边界）见
+> [AI 请求稳定性实施方案](AI_REQUEST_STABILITY.md)。下文所有源码行号、类名、
+> 回放用例和模式数据均为迁移前基线，仅供追溯，不再是实施指引。
 
 ## 1. 交付目标与取舍
 
@@ -579,20 +586,19 @@ git diff --check
   `BASELINE / SHADOW / GUARDED` 并调用真实模型；未向远程仓库或 Release 上传 APK。
 
 模式由 `app/build.gradle` 的 `LINGXI_LOOP_MODE` 生成 `BuildConfig.LOOP_MODE`，新任务开始时
-读取。默认是 `BASELINE`；Gradle 会拒绝非法模式名，运行时遇到未知枚举也回退 `BASELINE`。
-没有设置页、远程配置或持久化任务开关。
+读取。默认是 `GUARDED`；Gradle 会拒绝非法模式名，运行时遇到未知枚举回退 `BASELINE`。
+引擎模式不是设置项；应用技能可在家人设置中独立开关。
 
 ```bash
-# 影子、 guarded 或测试影视模式；替换模式名即可
+# 回归对照与影子观察
+./gradlew -PLINGXI_LOOP_MODE=BASELINE testDebugUnitTest assembleRelease
 ./gradlew -PLINGXI_LOOP_MODE=SHADOW testDebugUnitTest assembleRelease
-./gradlew -PLINGXI_LOOP_MODE=GUARDED testDebugUnitTest assembleRelease
-./gradlew -PLINGXI_LOOP_MODE=VIDEO testDebugUnitTest assembleRelease
 
-# 不传属性，恢复原单步路径
+# 不传属性，恢复正式引擎
 ./gradlew testDebugUnitTest lintRelease assembleRelease
 ```
 
-`BASELINE` 不读取通用双环提示片段，不提供 `screen_navigate`；固定工具、多调用、末尾新图和
+`BASELINE` 不读取通用双环提示片段，不提供 `skill_execute`；固定工具、多调用、末尾新图和
 统一截止时间属于全部模式共用的请求稳定性合同，不能通过切回 `BASELINE` 撤销。戏曲多多专用
 短链路仍在各模式生效。关闭或回退新双环能力只需重新构建同签名 `BASELINE` 包；不是热切换，
 不需要清数据、重置授权或重放中断任务。

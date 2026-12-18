@@ -170,22 +170,6 @@ final class TaskNotebook {
         return milestone != null && milestones.contains(milestone);
     }
 
-    void recordEvidence(OutcomePolicy.Evidence evidence) {
-        if (evidence == null) return;
-        if (evidence.target == OutcomePolicy.TriState.YES) {
-            recordMilestone(VideoSkill.MILESTONE_MATCHED);
-        }
-        if (evidence.detail == OutcomePolicy.TriState.YES) {
-            recordMilestone(VideoSkill.MILESTONE_DETAIL);
-        }
-        if (evidence.fullscreen == OutcomePolicy.TriState.YES) {
-            recordMilestone(VideoSkill.MILESTONE_FULLSCREEN);
-        }
-        if (evidence.playing == OutcomePolicy.TriState.YES) {
-            recordMilestone(VideoSkill.MILESTONE_PLAYBACK);
-        }
-    }
-
     void recordChange(ChangeKind kind) {
         if (kind == null) return;
         recentChanges.add(kind);

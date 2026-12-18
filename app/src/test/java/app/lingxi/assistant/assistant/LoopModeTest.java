@@ -5,12 +5,12 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class LoopModeTest {
-    @Test public void releaseDefaultsToBaselineAndUnknownModeFailsClosed() {
+    @Test public void onlyEngineDiagnosticsRemainAndUnknownModeFailsClosed() {
         assertEquals(LoopMode.BASELINE, LoopMode.parse(null));
         assertEquals(LoopMode.BASELINE, LoopMode.parse("invalid"));
         assertFalse(LoopMode.SHADOW.guardsActions());
-        assertFalse(LoopMode.GUARDED.offersVideoGoal());
-        assertTrue(LoopMode.VIDEO.offersVideoGoal());
-        assertNull("no unverified production adapter", VideoProfiles.production());
+        assertEquals(LoopMode.BASELINE, LoopMode.parse("VIDEO"));
+        assertTrue(LoopMode.GUARDED.guardsActions());
+        assertEquals(3, LoopMode.values().length);
     }
 }

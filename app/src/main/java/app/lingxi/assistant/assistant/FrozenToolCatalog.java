@@ -23,7 +23,7 @@ final class FrozenToolCatalog {
     private final Map<String, McpTool> remote;
     private final byte[] serialized;
 
-    FrozenToolCatalog(boolean visual, boolean videoGoal, Map<String, McpTool> discovered) {
+    FrozenToolCatalog(boolean visual, Map<String, McpTool> discovered) {
         Map<String, ToolSpec> base = new LinkedHashMap<>();
         for (ToolSpec tool : ToolSchemas.baseTools()) base.put(tool.getName(), tool);
         List<ToolSpec> ordered = new ArrayList<>();
@@ -31,7 +31,7 @@ final class FrozenToolCatalog {
             if (!visual && name.startsWith("screen_")) continue;
             ordered.add(base.get(name));
         }
-        if (visual && videoGoal) ordered.add(ToolSchemas.videoNavigation());
+        ordered.add(ToolSchemas.skillRead());
         List<String> remoteNames = new ArrayList<>();
         if (discovered != null) remoteNames.addAll(discovered.keySet());
         Collections.sort(remoteNames);

@@ -5,7 +5,6 @@ import app.lingxi.assistant.util.Json;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -17,7 +16,7 @@ final class ToolSchemas {
         Map<String, Object> sharjeckProps = Json.obj();
         sharjeckProps.put("text", schema("string", "交给夏杰识别并执行的完整中文指令"));
         sharjeckProps.put("observe_after", schema("boolean",
-                "仅在影视搜索后需要继续看图选片时为 true，其他指令省略或 false"));
+                "影视搜索或启动应用后还需要继续看图操作时为 true，其他指令省略或 false"));
         tools.add(new ToolSpec("sharjeck_execute",
                 "调用夏杰原生能力。戏曲搜索和播放禁止使用；返回只代表已发送，不代表执行成功。",
                 object(sharjeckProps, "text"), true));
@@ -73,18 +72,13 @@ final class ToolSchemas {
         return tools;
     }
 
-    static ToolSpec videoNavigation() {
+    static ToolSpec skillRead() {
         Map<String, Object> properties = Json.obj();
-        Map<String, Object> goal = schema("string", "唯一支持的影视目标");
-        goal.put("enum", Collections.singletonList("PLAY_FULLSCREEN"));
-        Map<String, Object> type = schema("string", "用户原话明确给出的内容类型");
-        type.put("enum", Arrays.asList("TV_SERIES", "MOVIE"));
-        properties.put("goal", goal);
-        properties.put("title", schema("string", "当前用户原话中的精确片名，1到60个字符"));
-        properties.put("content_type", type);
-        return new ToolSpec("screen_navigate",
-                "在已适配的精确片名结果或详情页执行受控短流程；不接受脚本或自定义步骤。",
-                object(properties, "goal", "title", "content_type"), true);
+        Map<String, Object> id = schema("string", "本机可用技能目录中的 ID");
+        id.put("maxLength", 32);
+        properties.put("skill_id", id);
+        return new ToolSpec(ManualContext.TOOL, "只读：查看指定应用的使用手册，不执行任何操作。",
+                object(properties, "skill_id"));
     }
 
     private static Map<String, Object> schema(String type, String description) {

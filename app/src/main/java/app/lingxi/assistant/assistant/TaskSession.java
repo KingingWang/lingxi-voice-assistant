@@ -36,19 +36,12 @@ final class TaskSession {
     boolean review, reviewAnnounced;
     boolean privateReply;
     boolean submitted;
-    boolean skillEntered;
-    boolean goalAttempted;
-    boolean noticeSearchPending;
     boolean reviewOnly;
     boolean dispatchUnknown;
     boolean blockedAny;
-    boolean lastNativeSearchDuplicate;
-    GoalSpec goal;
-    OutcomePolicy.Evidence evidence = OutcomePolicy.Evidence.UNKNOWN_ALL;
     FeedbackEvent.Type outcome;
     static final String TOOL_PREFIX = "工具结果（仅供参考）：";
     int nativeCalls;
-    String search = "";
     private String toolSummary = "";
     private String informationSummary = "";
 

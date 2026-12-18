@@ -27,6 +27,7 @@ import app.lingxi.assistant.net.TinyHttpServer;
 import app.lingxi.assistant.screen.FrameCaptureException;
 import app.lingxi.assistant.screen.NodeIndex;
 import app.lingxi.assistant.screen.ScreenFacts;
+import app.lingxi.assistant.skills.SkillCatalog;
 import app.lingxi.assistant.util.Json;
 
 import static org.junit.Assert.*;
@@ -94,7 +95,6 @@ public final class RequestStabilityScenarioTest {
         final List<List<String>> toolNames = new ArrayList<>();
         final List<List<Map<String, Object>>> uploaded = new ArrayList<>();
         final List<ScreenFacts> frames = new ArrayList<>();
-        final Deque<ScreenFacts> probes = new ArrayDeque<>();
         final List<Integer> failedCaptures = new ArrayList<>();
         final Map<Integer, RuntimeException> injectedCaptureFailures = new LinkedHashMap<>();
         final List<Integer> staleChecks = new ArrayList<>();
@@ -112,6 +112,7 @@ public final class RequestStabilityScenarioTest {
         boolean cancelOnCapture;
         boolean revokeAfterRequest;
         boolean configurationRevoked;
+        SkillCatalog manuals = SkillCatalog.empty();
         long stepMs = 1_000L;
         long captureFailureMs = 0L;
         long sendMs = 0L;
@@ -132,8 +133,7 @@ public final class RequestStabilityScenarioTest {
 
         String run(String user) {
             lastUser = user;
-            TaskRunner runner = new TaskRunner(task, this, user, directCommands,
-                    new FakeVideoProfile(true));
+            TaskRunner runner = new TaskRunner(task, this, user, directCommands);
             task.runner = runner;
             try {
                 return runner.run();
@@ -142,6 +142,8 @@ public final class RequestStabilityScenarioTest {
                 return runner.finishTimedOut();
             }
         }
+
+        @Override public SkillCatalog manuals() { return manuals; }
 
         @Override public boolean send(String command) {
             event("native:" + command);
@@ -241,12 +243,8 @@ public final class RequestStabilityScenarioTest {
             return "新闻 " + category + "：测试标题。";
         }
 
-        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
+        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts() {
             return frames.isEmpty() ? null : frames.get(Math.min(captures, frames.size() - 1));
-        }
-
-        @Override public app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
-            return probes.isEmpty() ? currentFacts(goal) : probes.removeFirst();
         }
 
         @Override public int usedActions() { return actionsCount; }
@@ -337,10 +335,11 @@ public final class RequestStabilityScenarioTest {
         }
         List<String> names = device.toolNames.get(0);
         for (List<String> round : device.toolNames) assertEquals(names, round);
-        int expected = (visual ? 7 : 4) + device.remote.size()
-                + (device.toolNames.get(0).contains("screen_navigate") ? 1 : 0);
+        int expected = (visual ? 7 : 4) + device.remote.size() + 1;
         assertEquals(names.toString(), expected, names.size());
         assertTrue(names.containsAll(Arrays.asList(BASE_NAMES)));
+        assertTrue(names.contains("skill_read"));
+        assertFalse(names.contains("skill_execute"));
         if (visual) assertTrue(names.containsAll(Arrays.asList(SCREEN_NAMES)));
         else assertFalse(names.contains("screen_tap"));
     }
@@ -475,7 +474,7 @@ public final class RequestStabilityScenarioTest {
             assertEquals(http.eventLog + " traces=" + http.traces + " bodies=" + bodies, "天气和新闻都查到了。", reply);
             assertEquals(http.eventLog.toString(), 3, attempts.get());
             assertCatalogStable(http, true);
-            assertEquals(9, http.toolNames.get(0).size());
+            assertEquals(10, http.toolNames.get(0).size());
             assertEquals(3, http.task.metrics.frameUploadAttempts);
             assertEquals(3, http.task.metrics.frameUploadSuccesses);
             assertAuto(bodies.get(0));
@@ -696,11 +695,15 @@ public final class RequestStabilityScenarioTest {
     }
 
     private static app.lingxi.assistant.screen.ScreenFacts facts(String pageLabel) {
+        return facts("test.video", pageLabel);
+    }
+
+    private static app.lingxi.assistant.screen.ScreenFacts facts(String packageName, String pageLabel) {
         return app.lingxi.assistant.screen.ScreenFacts.from(new NodeIndex(
                 java.util.Collections.singletonList(new NodeIndex.Node(1, pageLabel, "",
                         true, false, false, 0, 0, 200, 100)),
                 true, false, new ArrayList<int[]>()),
-                "test.video", 1, 1000, 600);
+                packageName, 1, 1000, 600);
     }
 
     private static List<String> filterPrefix(List<String> values, String... prefixes) {
@@ -860,9 +863,10 @@ public final class RequestStabilityScenarioTest {
 
         device.run("帮我看看扩展");
         List<String> declared = device.toolNames.get(0);
-        assertEquals(4 + 16, declared.size());
+        assertEquals(5 + 16, declared.size());
+        assertEquals("skill_read", declared.get(4));
         // Remote declarations are sorted independently of the reverse remote order.
-        List<String> remoteDeclared = new ArrayList<>(declared.subList(4, declared.size()));
+        List<String> remoteDeclared = new ArrayList<>(declared.subList(5, declared.size()));
         List<String> sorted = new ArrayList<>(remoteDeclared);
         Collections.sort(sorted);
         assertEquals(sorted, remoteDeclared);
@@ -1089,7 +1093,6 @@ public final class RequestStabilityScenarioTest {
     /** F06: a valid ASR preview is consumed once; a late preview never overrides a new frame. */
     @Test public void f06AsrPreviewConsumedOnceOrDropped() {
         Device preview = new Device(LoopMode.BASELINE, true, answer("看到了。"));
-        preview.probes.add(facts("preview-page"));
         assertEquals("看到了。", preview.run("看看屏幕"));
         assertEquals(1, preview.requests);
         assertLatestImageOnly(preview, 0, "F1");
@@ -1299,7 +1302,7 @@ public final class RequestStabilityScenarioTest {
             }
             assertEquals("扩展调用完成。", device.run("用扩展处理一下"));
             assertCatalogStable(device, false);
-            assertEquals(5 + 4, device.toolNames.get(0).size());
+            assertEquals(5 + 5, device.toolNames.get(0).size());
             assertEquals(Arrays.asList("a", "b", "c", "d", "e"), toolCalls);
             // The batch closes before the second-turn call.
             assertClosedGroup(device, 1, "r1", "r2", "r3", "r4");
@@ -1349,16 +1352,18 @@ public final class RequestStabilityScenarioTest {
         }
     }
 
-    /** V01: V declaration depends only on initial VIDEO+adapter capability. */
-    @Test public void v01VideoCatalogDependsOnlyOnInitialCapability() {
+    /** V01: skill_read is a fixed knowledge tool in every engine and authorization state. */
+    @Test public void v01SkillReadIsAlwaysDeclaredAndNeverExecutesApplicationLogic() {
         for (LoopMode mode : LoopMode.values()) {
-            Device device = new Device(mode, true, answer("好的。"));
-            assertEquals("好的。", device.run("天空为什么是蓝色"));
-            List<String> names = device.toolNames.get(0);
-            assertEquals(mode.name(), names.contains("screen_navigate"), mode == LoopMode.VIDEO);
-            assertCatalogStable(device, true);
+            for (boolean visual : new boolean[]{true, false}) {
+                Device device = new Device(mode, visual, answer("好的。"));
+                assertEquals("好的。", device.run("天空为什么是蓝色"));
+                assertCatalogStable(device, visual);
+                assertTrue(device.toolNames.get(0).contains("skill_read"));
+                assertFalse(device.toolNames.get(0).contains("skill_execute"));
+                assertEquals(0, device.actionsCount + device.sent.size());
+            }
         }
-        // SHADOW and BASELINE serialize identically for the same configuration.
         Device baseline = new Device(LoopMode.BASELINE, true, answer("好的。"));
         baseline.run("天空为什么是蓝色");
         Device shadow = new Device(LoopMode.SHADOW, true, answer("好的。"));
@@ -1366,17 +1371,122 @@ public final class RequestStabilityScenarioTest {
         assertArrayEquals(baseline.toolBytes.get(0), shadow.toolBytes.get(0));
     }
 
-    /** V02: a structured video goal cannot be bypassed by an atomic screen action. */
-    @Test public void v02VideoGoalCannotBeBypassedByMixedBatch() {
-        Device video = new Device(LoopMode.VIDEO, true,
-                calls(tool("t", "screen_tap", "node_id", "node-1"),
-                        tool("w", "weather_query", "day", "today")),
-                answer("完成。"));
-        video.run("帮我找电视剧《西游记》，全屏播放");
-        assertEquals("atomic screen action must not bypass the structured goal",
-                0, video.actionsCount);
-        assertCatalogStable(video, true);
-        assertTrue(video.toolNames.get(0).contains("screen_navigate"));
+    @Test public void installedAndEnabledManualsOnlyAppearInTheFrozenDirectory() {
+        for (boolean video : new boolean[]{true, false}) {
+            for (boolean opera : new boolean[]{true, false}) {
+                AppSettings.Snapshot config = new AppSettings.Snapshot(Json.obj(
+                        "api_base_url", "https://example.org", "api_key", "test",
+                        "screen_all_requests", true, "skill_video_enabled", video,
+                        "skill_opera_enabled", opera));
+                Device device = new Device(1L, config, LoopMode.GUARDED, answer("好的。"));
+                device.manuals = twoManuals();
+                device.run("天空为什么是蓝色");
+                assertCatalogStable(device, true);
+                String system = String.valueOf(device.uploaded.get(0).get(0).get("content"));
+                assertEquals(video, system.contains("video"));
+                assertEquals(opera, system.contains("opera"));
+                assertFalse(system.contains("uninstalled"));
+                assertEquals(0, device.sent.size() + device.actionsCount);
+            }
+        }
+        Device missing = new Device(LoopMode.GUARDED, true, answer("好的。"));
+        missing.run("你好");
+        assertCatalogStable(missing, true);
+        assertFalse(String.valueOf(missing.uploaded.get(0).get(0).get("content")).contains("video"));
+    }
+
+    @Test public void currentApplicationManualIsPreloadedOnceBeforeTheFirstHttpTurn() {
+        Device device = new Device(LoopMode.GUARDED, true, answer("看到了。"));
+        device.manuals = twoManuals();
+        device.frames.add(facts("搜索"));
+        assertEquals("看到了。", device.run("看看屏幕"));
+        assertEquals(1, device.requests);
+        assertCatalogStable(device, true);
+        assertLatestImageOnly(device, 0, "F1");
+        String body = device.bodies.get(0);
+        assertTrue(body.contains("skill_read"));
+        assertTrue(body.contains("VIDEO_MANUAL_MARKER"));
+        assertTrue(body.contains("tool_call_id"));
+        assertTrue(body.contains("app_version"));
+        assertFalse(body.contains("test.video"));
+        assertFalse(body.contains("OPERA_MANUAL_MARKER"));
+    }
+
+    @Test public void modelMayReadAnotherInstalledManualWhileLaunchingItsApplication() {
+        Device device = new Device(LoopMode.GUARDED, true,
+                calls(tool("read", "skill_read", "skill_id", "opera"),
+                        tool("launch", "sharjeck_execute", "text", "打开戏曲多多",
+                                "observe_after", true)),
+                answer("已打开，等待画面。"));
+        device.manuals = twoManuals();
+        device.frames.add(facts("app.launcher", "桌面"));
+        device.run("我想听河南坠子");
+        assertEquals(2, device.requests);
+        assertCatalogStable(device, true);
+        assertEquals(Collections.singletonList("打开戏曲多多"), device.sent);
+        assertEquals(0, device.actionsCount);
+        assertTrue(device.bodies.get(1).contains("OPERA_MANUAL_MARKER"));
+    }
+
+    @Test public void unknownSkillReadIsRejectedWithoutSideEffects() {
+        Device device = new Device(LoopMode.GUARDED, true,
+                calls(tool("x", "skill_read", "skill_id", "uninstalled")), answer("好的。"));
+        device.manuals = twoManuals();
+        device.run("天空为什么是蓝色");
+        assertCatalogStable(device, true);
+        assertEquals(2, device.requests);
+        assertEquals(0, device.sent.size() + device.actionsCount);
+        assertTrue(device.task.blockedAny);
+    }
+
+    @Test public void retiredSkillExecuteIsNeitherDeclaredNorExecuted() {
+        Device device = new Device(LoopMode.GUARDED, true,
+                calls(tool("x", "skill_execute", "skill", "video.play", "title", "西游记",
+                        "content_type", "TV_SERIES")));
+        device.manuals = twoManuals();
+        device.run("天空为什么是蓝色");
+        assertCatalogStable(device, true);
+        assertEquals(1, device.requests);
+        assertEquals(0, device.sent.size() + device.actionsCount);
+        assertFalse(device.toolNames.get(0).contains("skill_execute"));
+    }
+
+    @Test public void finalRequestKeepsSkillReadAndMcpButDoesNotDispatchLateRead() {
+        ToolCall late = tool("late", "skill_read", "skill_id", "video");
+        Device timed = new Device(LoopMode.GUARDED, true, calls(late)) {
+            @Override public ChatResponse ask(ChatClient.RequestSource source) throws IOException {
+                ChatResponse reply = super.ask(source);
+                now[0] = 60_000L;
+                return reply;
+            }
+        };
+        timed.manuals = twoManuals();
+        timed.lateResponses.add(calls(late));
+        addRemote(timed, 2);
+        timed.run("天空为什么是蓝色");
+        assertCatalogStable(timed, true);
+        assertTrue(timed.toolNames.get(0).contains("skill_read"));
+        assertEquals(2, timed.requests);
+        assertEquals(1, timed.eventCount("final"));
+        assertAuto(timed.bodies.get(1));
+        assertEquals(1, countString(timed.bodies.get(1), FINAL_PROMPT));
+        assertLatestImageOnly(timed, 1, "F2");
+        assertEquals(0, timed.task.metrics.callsExecuted);
+        assertEquals(0, timed.actionsCount + timed.sent.size());
+    }
+
+    private static SkillCatalog twoManuals() {
+        Map<String, String> files = new LinkedHashMap<>();
+        files.put("skills/video/SKILL.md", "---\nid: video\nname: 影视仓\n"
+                + "description: 影视搜索与播放\npackages:\n  - test.video\n"
+                + "tested_versions:\n  - 6.2.14\n---\n\nVIDEO_MANUAL_MARKER\n");
+        files.put("skills/opera/SKILL.md", "---\nid: opera\nname: 戏曲多多\n"
+                + "description: 戏曲分类与播放\npackages:\n  - test.opera\n---\n\n"
+                + "OPERA_MANUAL_MARKER\n");
+        Map<String, String> installed = new LinkedHashMap<>();
+        installed.put("test.video", "6.2.14");
+        installed.put("test.opera", "1.0.0");
+        return SkillCatalog.load(files, installed);
     }
 
     /** D01: twelve 1-second turns still run at round 12; no summary once complete. */
@@ -1457,7 +1567,7 @@ public final class RequestStabilityScenarioTest {
                 java.util.concurrent.Executors.newSingleThreadExecutor();
         java.util.concurrent.Future<String> ordinary = pool.submit(() -> {
             TaskRunner runner = new TaskRunner(blocked.task, blocked, "帮我找西游记",
-                    blocked.directCommands, new FakeVideoProfile(true));
+                    blocked.directCommands);
             blocked.task.runner = runner;
             return runner.run();
         });
@@ -1532,7 +1642,7 @@ public final class RequestStabilityScenarioTest {
         finalPort.lateResponses.add(answer("五项结果已收尾。"));
         completed.finalPort = finalPort;
         TaskRunner runner = new TaskRunner(completed.task, completed,
-                "查今天天气", completed.directCommands, new FakeVideoProfile(true));
+                "查今天天气", completed.directCommands);
         completed.runner = runner;
         completed.task.runner = runner;
         assertEquals("late append must be a no-op", "", runner.run());
@@ -1638,7 +1748,7 @@ public final class RequestStabilityScenarioTest {
     @Test public void d08ConcurrentFinalizationAndRewakeCancellation() throws Exception {
         BlockingFinalDevice racing = new BlockingFinalDevice();
         TaskRunner racingRunner = new TaskRunner(racing.task, racing, "旧任务指令",
-                racing.directCommands, new FakeVideoProfile(true));
+                racing.directCommands);
         racing.task.runner = racingRunner;
         java.util.concurrent.ExecutorService finals =
                 java.util.concurrent.Executors.newFixedThreadPool(2);

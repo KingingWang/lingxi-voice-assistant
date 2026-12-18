@@ -1,6 +1,8 @@
 package app.lingxi.assistant.assistant;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -35,6 +37,7 @@ import app.lingxi.assistant.prompt.PromptAssets;
 import app.lingxi.assistant.safety.CommandSafety;
 import app.lingxi.assistant.screen.FrameCaptureException;
 import app.lingxi.assistant.screen.ScreenController;
+import app.lingxi.assistant.skills.SkillCatalog;
 import app.lingxi.assistant.sharjeck.SharjeckClient;
 
 /** Android lifecycle and side-effect boundary. TaskRunner owns the routing policy. */
@@ -63,7 +66,7 @@ public final class AssistantController {
     private final Map<String, String> directCommands;
     private final FeedbackSink feedback;
     private long speechSequence;
-    private String template, capabilities, guardedPrompt, videoPrompt;
+    private String template, capabilities, guardedPrompt, skillsPrompt;
     private TaskSession current;
     private AndroidPort port;
     private boolean closed;
@@ -127,8 +130,7 @@ public final class AssistantController {
         task.user = utterance;
         AndroidPort device = port != null ? port : new AndroidPort(task);
         port = device;
-        task.runner = new TaskRunner(task, device, utterance, directCommands,
-                VideoProfiles.production(context));
+        task.runner = new TaskRunner(task, device, utterance, directCommands);
         status(task, "正在处理");
         feedback.emit(generation, FeedbackEvent.Type.PROCESSING, "");
         scheduleExpiry(task);
@@ -202,7 +204,6 @@ public final class AssistantController {
         if (current.reminder != null) current.reminder.cancel(false);
         if (current.finalWork != null) current.finalWork.cancel(true);
         current.cancel();
-        current.nativeSearches.cancel(current.generation);
         if (interrupt && current.worker != null) current.worker.cancel(true);
         if (port != null) port.closeScreen();
         port = null;
@@ -227,7 +228,6 @@ public final class AssistantController {
             // Only this worker mutates the notebook; clear it after the runner has stopped.
             if (task.phase() != TaskSession.Phase.FINALIZING) {
                 task.notebook.clear();
-                task.goal = null;
             }
         }
         if (task.phase() == TaskSession.Phase.FINALIZING) return;
@@ -308,7 +308,6 @@ public final class AssistantController {
             task.metrics.finalizationMs = task.clock.getAsLong() - started;
             device.closeScreen();
             task.notebook.clear();
-            task.goal = null;
         }
         completeFinal(task, reply);
     }
@@ -427,8 +426,8 @@ public final class AssistantController {
                 if (task.loopMode.guardsActions() && guardedPrompt == null) {
                     guardedPrompt = PromptAssets.read(context.getAssets(), "prompts/loop_guarded.md");
                 }
-                if (task.loopMode.offersVideoGoal() && videoPrompt == null) {
-                    videoPrompt = PromptAssets.read(context.getAssets(), "prompts/loop_video.md");
+                if (task.loopMode.guardsActions() && skillsPrompt == null) {
+                    skillsPrompt = PromptAssets.read(context.getAssets(), "prompts/loop_skills.md");
                 }
             } catch (IOException e) {
                 throw new IllegalStateException("Prompt assets unavailable", e);
@@ -443,8 +442,9 @@ public final class AssistantController {
                 previous = history.snapshot(task);
             }
             String activeTemplate = template;
-            if (task.loopMode.guardsActions()) activeTemplate += "\n\n" + guardedPrompt;
-            if (task.loopMode.offersVideoGoal()) activeTemplate += "\n\n" + videoPrompt;
+            if (task.loopMode.guardsActions()) {
+                activeTemplate += "\n\n" + guardedPrompt + "\n\n" + skillsPrompt;
+            }
             return Messages.initial(activeTemplate, capabilities, () -> InstalledApps.prompt(context),
                     memory.prompt(), previous, user);
         }
@@ -486,7 +486,6 @@ public final class AssistantController {
                     + "; cacheMiss=" + response.getPromptCacheMissTokens()
                     + "; toolCalls=" + response.getToolCalls().size()
                     + "; nativeCalls=" + task.nativeCalls
-                    + "; skill=" + task.skillEntered
                     + "; finish=" + response.getFinishReason()
                     + "; contentChars=" + (response.getContent() == null
                     ? 0 : response.getContent().length()));
@@ -514,9 +513,31 @@ public final class AssistantController {
             AppSettings.Snapshot live = settings.snapshot();
             if (!live.url.equals(task.settings.url) || !live.key.equals(task.settings.key)
                     || !live.model.equals(task.settings.model) || !live.scope.equals(task.settings.scope)
-                    || !live.mcp.equals(task.settings.mcp)) {
+                    || !live.mcp.equals(task.settings.mcp)
+                    || !AppSettings.skillsUnchanged(task.settings, live)) {
                 task.cancel();
                 throw new CancelToken.CancelledException();
+            }
+        }
+
+        @Override public SkillCatalog manuals() {
+            return SkillCatalog.installed(context);
+        }
+
+        @Override public void describeApp(String packageName, Map<String, Object> metadata) {
+            try {
+                PackageManager manager = context.getPackageManager();
+                PackageInfo info = manager.getPackageInfo(packageName, 0);
+                if (info.versionName != null && info.versionName.matches("[a-zA-Z0-9._-]{1,32}")) {
+                    metadata.put("app_version", info.versionName);
+                }
+                if (info.applicationInfo == null) return;
+                CharSequence label = manager.getApplicationLabel(info.applicationInfo);
+                if (label == null || packageName.equals(label.toString().trim())) return;
+                String name = InstalledApps.render(Collections.singletonList(label.toString()));
+                if (!name.isEmpty()) metadata.put("app_name", name);
+            } catch (PackageManager.NameNotFoundException | RuntimeException unavailable) {
+                // Optional display metadata must not invalidate a safe screenshot.
             }
         }
 
@@ -565,43 +586,9 @@ public final class AssistantController {
             screen.awaitChange(Math.min(limitMs, remainingIo()));
         }
 
-        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts(GoalSpec goal) {
+        @Override public app.lingxi.assistant.screen.ScreenFacts currentFacts() {
             checkIo();
             return screen.currentFacts();
-        }
-
-        @Override public app.lingxi.assistant.screen.ScreenFacts probeFacts(GoalSpec goal) {
-            checkIo();
-            return screen.probeFacts();
-        }
-
-        @Override public app.lingxi.assistant.screen.ScreenFacts captureFacts(GoalSpec goal) {
-            checkIo();
-            if (!settings.mayShareScreen(task.settings)
-                    || !finalIo && task.remaining() < 1800L) {
-                if (!settings.mayShareScreen(task.settings)) {
-                    throw new SecurityException("screen permission revoked");
-                }
-                throw FrameCaptureException.of(FrameCaptureException.Reason.DEADLINE_REACHED,
-                        "capture deadline reached");
-            }
-            try {
-                long limit = finalIo ? Math.max(0L,
-                        Math.min(1500L, task.finalRemaining() - 3000L))
-                        : Math.min(7000L, task.remaining() - 1500L);
-                if (limit <= 0L) {
-                    throw FrameCaptureException.of(
-                            FrameCaptureException.Reason.DEADLINE_REACHED,
-                            "capture deadline reached");
-                }
-                frames.take(limit);
-                return screen.currentFacts();
-            } finally {
-                // The deterministic inner loop may immediately tap a node from this exact
-                // capture. Drop only the pixels; guarded actions still re-check the live
-                // package/window and re-resolve the node before dispatch.
-                screen.releaseImage();
-            }
         }
 
         @Override public int usedActions() {
@@ -626,6 +613,7 @@ public final class AssistantController {
         }
 
         @Override public String act(ToolCall call) {
+            checkConfiguration();
             if (!settings.mayShareScreen(task.settings)) throw new SecurityException("revoked");
             checkIo();
             String result;
