@@ -60,6 +60,9 @@ public final class AssistantPromptTest {
         assertTrue(prompt.contains("黑屏、缓冲、转圈、加载中或播放错误都不能说已播放"));
         assertTrue(prompt.contains("不登录"));
         assertTrue(prompt.contains("禁止重复点击同一结果"));
+        assertTrue(prompt.contains("目标卡片已有高亮或焦点框"));
+        assertTrue(prompt.contains("聚焦后的确认不是重复点击"));
+        assertTrue(prompt.contains("搜索计数仍在增长但已经显示精确结果"));
         assertTrue(prompt.contains("即使没有说“全屏”"));
         assertTrue(prompt.contains("具体应用经验参考技能手册"));
         assertTrue(prompt.contains("用 `skill_read` 读取技能完整手册"));
@@ -152,13 +155,18 @@ public final class AssistantPromptTest {
         assertTrue(manual.contains("packages:\n  - com.huawei.himovceie"));
         assertTrue(manual.contains("tested_versions:\n  - 6.2.14"));
         assertTrue(manual.contains("extends: common/video"));
-        assertTrue(manual.contains("不得把“后传、第六部、其他季、相似标题”当成目标")
-                || manual.contains("“后传、第六部、其他季、相似标题”不是目标"));
-        assertTrue(manual.contains("86版、87版、1987版"));
+        assertTrue(manual.contains("“后传、续集、第六部、其他季、相似标题”属于不同内容，不能混选"));
+        assertTrue(manual.contains("约定俗成的常见版本"));
+        assertTrue(manual.contains("西游记(六小龄童版)"));
         assertTrue(manual.contains("点击预览窗口进入全屏"));
         assertTrue(manual.contains("第一次点击可能只移动焦点"));
         assertTrue(manual.contains("实际搜索词只能是片名"));
         assertTrue(manual.contains("黑屏、缓冲、加载中都不能说已播放"));
+        assertTrue(manual.contains("搜索计数仍在增长"));
+        assertTrue(manual.contains("目标卡片已经聚焦"));
+        assertTrue(manual.contains("正在缓冲或显示网速"));
+        assertTrue(manual.contains("最多换一次"));
+        assertTrue(manual.contains("没有同版本替代结果就如实说明片源不可用"));
         assertFalse(manual.contains("skill_execute"));
     }
 
@@ -172,12 +180,16 @@ public final class AssistantPromptTest {
         assertTrue(minor.contains("点击空白区域关闭公告"));
         assertTrue(minor.contains("更多接口"));
         assertTrue(minor.contains("【进入QQ群】"));
+        assertTrue(minor.contains("标题为“更新公告”"));
+        assertTrue(minor.contains("没有关闭提示或底部按钮"));
         String exact = PromptTestFiles.read("skills/video/versions/6.2.14.md");
         assertTrue(exact.contains("## 详情页与播放"));
         assertTrue(exact.contains("previewPlayerBlock"));
         assertTrue(exact.contains("确认焦点到位后再按确定键激活"));
         assertTrue(exact.contains("用户指定了集数时只选择指定集"));
         assertTrue(exact.contains("播放指令已发出，请稍等"));
+        assertTrue(exact.contains("小窗正在缓冲、显示转圈或网速"));
+        assertTrue(exact.contains("下一步只点击一次小窗进入全屏"));
         assertTrue(exact.contains("《红楼梦》《西游记》"));
         assertTrue(exact.contains("## 成功判断标准"));
     }
@@ -204,6 +216,7 @@ public final class AssistantPromptTest {
         String common = PromptTestFiles.read("skills/common/video.md");
         assertTrue(common.contains("## 播放成功判断"));
         assertTrue(common.contains("第一次点击可能只是移动焦点"));
+        assertTrue(common.contains("聚焦后按 `enter` 是激活已选目标"));
         assertTrue(common.contains("播放器画面只能证明布局"));
         assertTrue(common.contains("同一搜索、同一结果、同一集不重复点击"));
         assertFalse(common.contains("com.huawei.himovceie"));
