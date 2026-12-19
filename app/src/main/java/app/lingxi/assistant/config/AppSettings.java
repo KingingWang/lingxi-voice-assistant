@@ -20,11 +20,15 @@ import app.lingxi.assistant.util.Json;
 public final class AppSettings {
     public static final String DEFAULT_BASE_URL = "";
     public static final String DEFAULT_MODEL = "ds-v4f";
+    public static final String DEFAULT_TTS_MODEL = "";
 
     private static final String PREFS = "assistant_settings";
     private static final String KEY_BASE_URL = "api_base_url";
     private static final String KEY_API_KEY = "api_key";
     private static final String KEY_MODEL = "model";
+    private static final String KEY_TTS_BASE_URL = "tts_base_url";
+    private static final String KEY_TTS_API_KEY = "tts_api_key";
+    private static final String KEY_TTS_MODEL = "tts_model";
     private static final String KEY_MCP = "mcp_json";
     private static final String KEY_SCOPE = "memory_scope";
     // The legacy opt-in covered only selected tasks, not pre-capture and every model request.
@@ -36,7 +40,7 @@ public final class AppSettings {
 
     /** Capture all settings together at wake time, before any recognition/network delay. */
     public static final class Snapshot {
-        public final String url, key, model, mcp, scope;
+        public final String url, key, model, ttsUrl, ttsKey, ttsModel, mcp, scope;
         public final boolean screenEnabled;
         public final Map<String, String> favorites;
         private final Set<String> disabledSkills;
@@ -45,6 +49,9 @@ public final class AppSettings {
             url = value(data, KEY_BASE_URL, DEFAULT_BASE_URL);
             key = value(data, KEY_API_KEY, "");
             model = value(data, KEY_MODEL, DEFAULT_MODEL);
+            ttsUrl = value(data, KEY_TTS_BASE_URL, DEFAULT_BASE_URL);
+            ttsKey = value(data, KEY_TTS_API_KEY, "");
+            ttsModel = value(data, KEY_TTS_MODEL, DEFAULT_TTS_MODEL);
             mcp = value(data, KEY_MCP, "");
             scope = value(data, KEY_SCOPE, "");
             screenEnabled = Boolean.TRUE.equals(data.get(KEY_SCREEN));
@@ -81,6 +88,21 @@ public final class AppSettings {
                     Collections.emptyMap()).isEmpty();
         }
 
+        /** A blank TTS address inherits the model endpoint; a blank model selects Sharjeck. */
+        public String speechUrl() {
+            return ttsUrl.isEmpty() ? url : ttsUrl;
+        }
+
+        /** Never forward the model credential to an explicitly different TTS endpoint. */
+        public String speechKey() {
+            if (!ttsKey.isEmpty()) return ttsKey;
+            return ttsUrl.isEmpty() || sameBase(ttsUrl, url) ? key : "";
+        }
+
+        public boolean speechConfigured() {
+            return !ttsModel.isEmpty() && secureAddress(speechUrl()) && !speechKey().isEmpty();
+        }
+
         private static String value(Map<String, ?> data, String key, String fallback) {
             Object value = data.get(key);
             return value instanceof String ? ((String) value).trim() : fallback;
@@ -107,8 +129,20 @@ public final class AppSettings {
         return value(KEY_MODEL, DEFAULT_MODEL);
     }
 
+    public String getTtsBaseUrl() {
+        return value(KEY_TTS_BASE_URL, DEFAULT_BASE_URL);
+    }
+
+    public String getTtsModel() {
+        return value(KEY_TTS_MODEL, DEFAULT_TTS_MODEL);
+    }
+
     public String getApiKey() {
         return value(KEY_API_KEY, "");
+    }
+
+    public String getTtsApiKey() {
+        return value(KEY_TTS_API_KEY, "");
     }
 
     public String getMcpJson() {
@@ -190,16 +224,21 @@ public final class AppSettings {
                 .putString(FeedbackSettings.KEY_DURATION, feedback.duration);
     }
 
-    public boolean save(String baseUrl, String apiKey, String model, String mcpJson,
+    public boolean save(String baseUrl, String apiKey, String model,
+                        String ttsBaseUrl, String ttsApiKey, String ttsModel, String mcpJson,
                         boolean screenEnabled, Map<String, Boolean> skillToggles,
                         Map<String, String> favorites) {
-        if (!validationError(baseUrl, apiKey, model, mcpJson, favorites).isEmpty()) return false;
+        if (!validationError(baseUrl, apiKey, model, ttsBaseUrl, ttsApiKey, ttsModel,
+                mcpJson, favorites).isEmpty()) return false;
         Snapshot old = snapshot();
         boolean changed = !old.url.equals(baseUrl.trim()) || !old.key.equals(apiKey.trim());
         SharedPreferences.Editor editor = preferences.edit()
                 .putString(KEY_BASE_URL, baseUrl.trim())
                 .putString(KEY_API_KEY, apiKey.trim())
                 .putString(KEY_MODEL, model.trim())
+                .putString(KEY_TTS_BASE_URL, ttsBaseUrl.trim())
+                .putString(KEY_TTS_API_KEY, ttsApiKey.trim())
+                .putString(KEY_TTS_MODEL, ttsModel.trim())
                 .putString(KEY_MCP, mcpJson.trim())
                 .putBoolean(KEY_SCREEN, screenEnabled)
                 .remove("screen_enabled")
@@ -218,10 +257,32 @@ public final class AppSettings {
 
     public static String validationError(String baseUrl, String apiKey, String model, String mcpJson,
                                          Map<String, String> favorites) {
+        return validationError(baseUrl, apiKey, model, "", "", "", mcpJson, favorites);
+    }
+
+    public static String validationError(String baseUrl, String apiKey, String model,
+                                         String ttsBaseUrl, String ttsApiKey, String ttsModel,
+                                         String mcpJson, Map<String, String> favorites) {
         if (!baseUrl.trim().isEmpty() || !apiKey.trim().isEmpty()) {
             if (!secureAddress(baseUrl.trim())) return "请填写有效的 HTTPS 模型地址";
             if (apiKey.trim().isEmpty() || !validToken(apiKey.trim())) return "请检查模型密钥";
             if (model.trim().isEmpty()) return "请填写模型名称";
+        }
+        if (!ttsBaseUrl.trim().isEmpty() && !secureAddress(ttsBaseUrl.trim())) {
+            return "请填写有效的 HTTPS TTS 地址，或留空沿用模型地址";
+        }
+        if (!ttsApiKey.trim().isEmpty() && !validToken(ttsApiKey.trim())) {
+            return "请检查 TTS 密钥";
+        }
+        if (!ttsModel.trim().isEmpty()) {
+            String speechUrl = ttsBaseUrl.trim().isEmpty() ? baseUrl.trim() : ttsBaseUrl.trim();
+            String speechKey = ttsApiKey.trim();
+            if (speechKey.isEmpty() && (ttsBaseUrl.trim().isEmpty()
+                    || sameBase(ttsBaseUrl.trim(), baseUrl.trim()))) {
+                speechKey = apiKey.trim();
+            }
+            if (!secureAddress(speechUrl)) return "TTS 已启用，请填写有效的模型或 TTS 地址";
+            if (speechKey.isEmpty()) return "不同的 TTS 地址需要填写独立密钥";
         }
         if (!mcpJson.trim().isEmpty()) {
             try {
@@ -261,6 +322,16 @@ public final class AppSettings {
         } catch (IllegalArgumentException e) {
             return false;
         }
+    }
+
+    private static boolean sameBase(String first, String second) {
+        return stripTrailingSlashes(first).equals(stripTrailingSlashes(second));
+    }
+
+    private static String stripTrailingSlashes(String value) {
+        String result = value == null ? "" : value.trim();
+        while (result.endsWith("/")) result = result.substring(0, result.length() - 1);
+        return result;
     }
 
     private String value(String key, String fallback) {

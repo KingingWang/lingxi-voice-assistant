@@ -12,10 +12,12 @@ final class RecentConversation {
     private final ConversationHistory turns = new ConversationHistory();
     private String scope = "";
     private long lastTurn;
+    private boolean hasLastTurn;
     private boolean repeatBlocked;
 
     void clear() {
         turns.clear();
+        hasLastTurn = false;
         repeatBlocked = true;
     }
 
@@ -24,9 +26,9 @@ final class RecentConversation {
         repeatBlocked = true;
     }
 
-    private long prepare(TaskSession task) {
+    private long prepareScope(TaskSession task) {
         long now = task.clock.getAsLong();
-        if (!scope.equals(task.settings.scope) || now - lastTurn >= IDLE_MS) {
+        if (!scope.equals(task.settings.scope)) {
             clear();
             scope = task.settings.scope;
         }
@@ -34,7 +36,7 @@ final class RecentConversation {
     }
 
     List<ConversationHistory.Turn> snapshot(TaskSession task) {
-        prepare(task);
+        prepareScope(task);
         return turns.snapshot();
     }
 
@@ -45,13 +47,18 @@ final class RecentConversation {
             blockRepeat();
             return;
         }
-        lastTurn = prepare(task);
-        turns.add(user, result, task.historySource());
+        long now = prepareScope(task);
+        lastTurn = now;
+        hasLastTurn = true;
+        turns.add(user, result, task.historySource(), now, task.historyContextNote());
         repeatBlocked = false;
     }
 
     String readBack(TaskSession task) {
-        prepare(task);
+        long now = prepareScope(task);
+        if (!hasLastTurn || now < lastTurn || now - lastTurn >= IDLE_MS) {
+            repeatBlocked = true;
+        }
         ConversationHistory.Turn turn = repeatBlocked ? null : turns.latest();
         if (turn == null) return EMPTY;
         switch (turn.source) {

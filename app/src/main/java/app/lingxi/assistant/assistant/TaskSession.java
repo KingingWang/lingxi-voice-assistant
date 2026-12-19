@@ -8,6 +8,8 @@ import app.lingxi.assistant.llm.CancelToken;
 import app.lingxi.assistant.BuildConfig;
 
 import java.util.concurrent.Future;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.LongSupplier;
 
 /** One wake owns its credentials, time, screen, and history of irreversible submissions. */
@@ -41,9 +43,13 @@ final class TaskSession {
     boolean blockedAny;
     FeedbackEvent.Type outcome;
     static final String TOOL_PREFIX = "工具结果（仅供参考）：";
+    static final String CONTEXT_NOTE_PREFIX = "执行摘要（仅供参考）：";
     int nativeCalls;
     private String toolSummary = "";
     private String informationSummary = "";
+    private final List<String> contextFacts = new ArrayList<>();
+    private int screenActionCount;
+    private boolean memorySaved;
 
     TaskSession(long generation, AppSettings.Snapshot settings, LongSupplier clock) {
         this(generation, settings, clock, LoopMode.parse(BuildConfig.LOOP_MODE),
@@ -217,6 +223,89 @@ final class TaskSession {
         if (completed) return reply;
         if (!informationSummary.isEmpty() && !privateReply) return TOOL_PREFIX + informationSummary;
         return toolSummary.isEmpty() ? "" : TOOL_PREFIX + toolSummary;
+    }
+
+    synchronized void recordNativeFact(String command, boolean suppressed) {
+        if (suppressed) {
+            addFact("夏杰搜索已在处理（未重复发送）");
+            return;
+        }
+        if (command == null) return;
+        String cleaned = command.replaceAll("[\\r\\n\\t]+", " ").replaceAll("\\s+", " ").trim();
+        if (cleaned.isEmpty() || ExecutionPolicy.containsImageData(cleaned)
+                || FeedbackPrivacy.isSensitive(cleaned)) {
+            return;
+        }
+        addFact("夏杰「" + truncateCodePoints(cleaned, 32) + "」（结果未核实）");
+    }
+
+    synchronized void recordWeatherFact(String day) {
+        String label = weatherDayLabel(day);
+        addFact(label.isEmpty() ? "查天气" : "查天气(" + label + ")");
+    }
+
+    synchronized void recordNewsFact() {
+        addFact("查新闻");
+    }
+
+    synchronized void recordMemoryFact() {
+        memorySaved = true;
+    }
+
+    synchronized void recordScreenFact() {
+        screenActionCount++;
+    }
+
+    synchronized void recordMcpFact(String toolName) {
+        String safe = toolName == null ? "" : toolName.trim();
+        if (safe.isEmpty() || !safe.matches("[a-zA-Z0-9_.-]{1,64}")
+                || FeedbackPrivacy.isSensitive(safe)) {
+            addFact("调用扩展（已发送，未核实）");
+            return;
+        }
+        addFact("扩展「" + safe + "」（已发送，未核实）");
+    }
+
+    private void addFact(String fact) {
+        if (fact == null || fact.isEmpty() || contextFacts.contains(fact)) return;
+        if (contextFacts.size() < 6) {
+            contextFacts.add(fact);
+        }
+    }
+
+    /** Bounded, sanitized local tool-fact summary for later model context only; never spoken. */
+    synchronized String historyContextNote() {
+        if (privateReply || phase == Phase.CANCELLED || token.isCancelled()
+                || dispatchUnknown || effect == Effect.UNKNOWN
+                || blockedAny || effect == Effect.REJECTED) {
+            return "";
+        }
+        List<String> items = new ArrayList<>(contextFacts);
+        if (memorySaved) items.add("已保存偏好");
+        if (screenActionCount > 0) items.add("屏幕操作" + screenActionCount + "次（未核实）");
+        if (items.isEmpty()) return "";
+        StringBuilder note = new StringBuilder();
+        for (String item : items) {
+            if (note.length() > 0) note.append('；');
+            note.append(item);
+        }
+        String value = truncateCodePoints(note.toString(), 160);
+        return FeedbackPrivacy.isSensitive(value) ? "" : value;
+    }
+
+    private static String weatherDayLabel(String day) {
+        if (day == null) return "";
+        switch (day) {
+            case "today": return "今天";
+            case "tomorrow": return "明天";
+            case "day_after_tomorrow": return "后天";
+            default: return "";
+        }
+    }
+
+    private static String truncateCodePoints(String value, int max) {
+        if (value.codePointCount(0, value.length()) <= max) return value;
+        return value.substring(0, value.offsetByCodePoints(0, max)) + "…";
     }
 
     String informationSpeech() {

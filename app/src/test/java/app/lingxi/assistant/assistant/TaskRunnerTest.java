@@ -780,7 +780,9 @@ public class TaskRunnerTest {
         assertEquals(1, history.snapshot(device.task).size());
         device.now++;
         assertEquals("刚才没有可以重复的回答。", history.readBack(device.task));
-        assertTrue(history.snapshot(device.task).isEmpty());
+        // Read-back expires after 2 minutes, while model context stays in the same scope.
+        assertEquals(1, history.snapshot(device.task).size());
+        assertEquals(0L, history.snapshot(device.task).get(0).timestampMs);
         history.complete(device.task, "再次提问", "新回答", true);
         TaskSession other = new TaskSession(2L, new AppSettings.Snapshot(
                 Json.obj("memory_scope", "other")), () -> device.now);
@@ -788,6 +790,50 @@ public class TaskRunnerTest {
         assertTrue(history.snapshot(device.task).isEmpty());
         assertEquals(0, device.requests + device.newsCalls + device.weatherCalls
                 + device.discovery + device.saves + device.actions + device.sent.size());
+    }
+
+    @Test public void toolContextNoteRecordsSafeFactsAndNeverEntersReadBack() {
+        RecentConversation history = new RecentConversation();
+        Device weather = new Device(true);
+        String reply = weather.run("后天天气怎么样");
+        history.complete(weather.task, "后天天气怎么样", reply, true);
+        ConversationHistory.Turn turn = history.snapshot(weather.task).get(0);
+        assertEquals("查天气(后天)", turn.contextNote);
+        assertEquals(reply, history.readBack(weather.task));
+        assertFalse(history.readBack(weather.task).contains("查天气"));
+
+        Device screen = new Device(true);
+        screen.response = call("screen_tap", "x", 321, "y", 654);
+        screen.followUp = answer();
+        String screenReply = screen.run("帮我点一下");
+        history.complete(screen.task, "帮我点一下", screenReply, true);
+        String note = history.snapshot(screen.task).get(1).contextNote;
+        assertEquals("屏幕操作1次（未核实）", note);
+        assertFalse(note.contains("321"));
+        assertFalse(note.contains("654"));
+        assertTrue(history.readBack(screen.task).contains("结果还没有确认"));
+
+        Device privateTask = new Device(true);
+        privateTask.task.recordNativeFact("打开爱奇艺", false);
+        privateTask.task.privateReply = true;
+        assertEquals("", privateTask.task.historyContextNote());
+    }
+
+    @Test public void toolContextNoteBlocksSensitiveCommandsAndUnknownOrCancelledTasks() {
+        Device sensitive = new Device(true);
+        sensitive.task.recordNativeFact("输入密码123456", false);
+        sensitive.task.recordMcpFact("mcp_token_read");
+        assertEquals("调用扩展（已发送，未核实）", sensitive.task.historyContextNote());
+
+        Device unknown = new Device(true);
+        unknown.task.recordScreenFact();
+        unknown.task.unknown();
+        assertEquals("", unknown.task.historyContextNote());
+
+        Device cancelled = new Device(true);
+        cancelled.task.recordWeatherFact("today");
+        cancelled.task.cancel();
+        assertEquals("", cancelled.task.historyContextNote());
     }
 
     @Test public void unavailableOrSensitiveLatestAnswerNeverExposesAnOlderOne() {

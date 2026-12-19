@@ -311,4 +311,24 @@ public final class AssistantPromptTest {
         assertTrue(rendered.contains("不自动调整媒体、夏杰播报或麦克风音量"));
         assertTrue(rendered.contains("不关闭或禁用 Wi-Fi、蓝牙、网络"));
     }
+
+    @Test public void historyMessagesIncludeRelativeAgeAndContextNoteWhenPresent() {
+        ConversationHistory history = new ConversationHistory();
+        history.add("旧问", "旧答", ConversationHistory.Source.ANSWER, 0L, "查天气(后天)");
+        history.add("近问", "近答", ConversationHistory.Source.ANSWER, 7_200_000L, "");
+        history.add("无时间", "答", ConversationHistory.Source.ANSWER, -1L, "");
+        List<Map<String, Object>> messages = Messages.initial(
+                PromptTestFiles.read(PromptAssets.SYSTEM_PROMPT), "能力", () -> "日历",
+                "", history.snapshot(), "现在呢", 7_260_000L);
+        assertEquals("[2小时前] 旧问", messages.get(1).get("content"));
+        assertEquals("旧答\n" + TaskSession.CONTEXT_NOTE_PREFIX + "查天气(后天)",
+                messages.get(2).get("content"));
+        assertEquals("[刚刚] 近问", messages.get(3).get("content"));
+        assertEquals("近答", messages.get(4).get("content"));
+        assertEquals("无时间", messages.get(5).get("content"));
+        assertEquals("[刚刚]", "[" + Messages.relativeAge(119_999L) + "]");
+        assertEquals("[几分钟前]", "[" + Messages.relativeAge(120_000L) + "]");
+        assertEquals("[10分钟前]", "[" + Messages.relativeAge(600_000L) + "]");
+        assertEquals("[3天前]", "[" + Messages.relativeAge(3L * 86_400_000L) + "]");
+    }
 }

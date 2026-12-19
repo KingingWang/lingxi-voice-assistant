@@ -45,6 +45,11 @@ public final class ChatClient {
         void onAttempt(boolean finalRequest);
     }
 
+    /** Receives UTF-8 content deltas only; tool arguments are never exposed as speech text. */
+    public interface ContentListener {
+        void onContent(String delta);
+    }
+
     /** A non-200 response with its attempt number for diagnostics. */
     public static final class HttpStatusException extends IOException {
         private final int status;
@@ -152,17 +157,23 @@ public final class ChatClient {
 
     public ChatResponse stream(RequestSource source, String model, CancelToken token,
                                long timeoutMs) throws IOException {
-        return stream(source, model, token, timeoutMs, MAX_HTTP_ATTEMPTS);
+        return stream(source, model, token, timeoutMs, null);
+    }
+
+    public ChatResponse stream(RequestSource source, String model, CancelToken token,
+                               long timeoutMs, ContentListener contentListener) throws IOException {
+        return stream(source, model, token, timeoutMs, MAX_HTTP_ATTEMPTS, contentListener);
     }
 
     /** The one permitted timeout-summary request has no HTTP retry. */
     public ChatResponse streamFinal(RequestSource source, String model, CancelToken token,
                                     long timeoutMs) throws IOException {
-        return stream(source, model, token, timeoutMs, 1);
+        return stream(source, model, token, timeoutMs, 1, null);
     }
 
     private ChatResponse stream(RequestSource source, String model, CancelToken token,
-                                long timeoutMs, int maxAttempts) throws IOException {
+                                long timeoutMs, int maxAttempts,
+                                ContentListener contentListener) throws IOException {
         long deadlineNs = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
         for (int attempt = 1; ; attempt++) {
@@ -170,7 +181,7 @@ public final class ChatClient {
             if (remainingMs <= 0L) throw new IOException("model deadline reached");
             try {
                 if (attemptObserver != null) attemptObserver.onAttempt(maxAttempts == 1);
-                return streamOnce(source, model, token, deadlineNs, attempt);
+                return streamOnce(source, model, token, deadlineNs, attempt, contentListener);
             } catch (HttpStatusException error) {
                 if (token != null) token.check();
                 if (!error.isRetryable() || attempt >= maxAttempts) throw error;
@@ -182,7 +193,8 @@ public final class ChatClient {
     }
 
     private ChatResponse streamOnce(RequestSource source, String model, CancelToken token,
-                                    long deadlineNs, int attempt) throws IOException {
+                                    long deadlineNs, int attempt,
+                                    ContentListener contentListener) throws IOException {
         if (token != null) {
             token.check();
         }
@@ -210,7 +222,7 @@ public final class ChatClient {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     connection.getInputStream(), StandardCharsets.UTF_8))) {
                 if (token != null) token.check();
-                return readStream(reader, token, deadlineNs);
+                return readStream(reader, token, deadlineNs, contentListener);
             }
         } catch (IOException | RuntimeException e) {
             // Depending on the Android/JDK HTTP implementation, aborting the socket may surface
@@ -350,7 +362,7 @@ public final class ChatClient {
     }
 
     private static ChatResponse readStream(BufferedReader reader, CancelToken token,
-                                           long deadlineNs)
+                                           long deadlineNs, ContentListener contentListener)
             throws IOException {
         StringBuilder content = new StringBuilder();
         Map<Integer, ToolAccumulator> tools = new TreeMap<>();
@@ -425,7 +437,9 @@ public final class ChatClient {
             Map<?, ?> delta = (Map<?, ?>) deltaValue;
             Object contentValue = delta.get("content");
             if (contentValue instanceof String) {
-                content.append(contentValue);
+                String textDelta = (String) contentValue;
+                content.append(textDelta);
+                if (contentListener != null) contentListener.onContent(textDelta);
             }
             Object toolCallsValue = delta.get("tool_calls");
             if (!(toolCallsValue instanceof List)) {

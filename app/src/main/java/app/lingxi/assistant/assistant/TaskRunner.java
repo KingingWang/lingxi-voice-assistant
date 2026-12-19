@@ -466,6 +466,11 @@ final class TaskRunner {
         task.check();
         String result = information.kind == IntentRouter.InformationRequest.Kind.WEATHER
                 ? port.weather(information.argument) : port.news(information.argument);
+        if (information.kind == IntentRouter.InformationRequest.Kind.WEATHER) {
+            task.recordWeatherFact(information.argument);
+        } else {
+            task.recordNewsFact();
+        }
         task.result(Effect.INFO, result);
         return result;
     }
@@ -796,6 +801,7 @@ final class TaskRunner {
                 throw uncertain;
             }
             submittedMemories.put(memoryKey, "saved");
+            task.recordMemoryFact();
             task.result(Effect.VERIFIED, "已记住这条长期偏好。");
             return "已记住这条长期偏好。";
         }
@@ -806,6 +812,7 @@ final class TaskRunner {
             try {
                 String result = port.weather(day);
                 task.check();
+                task.recordWeatherFact(day);
                 task.result(Effect.INFO, result);
                 informationCache.put(key, result);
                 return result;
@@ -822,6 +829,7 @@ final class TaskRunner {
             try {
                 String result = port.news(category);
                 task.check();
+                task.recordNewsFact();
                 task.result(Effect.INFO, result);
                 informationCache.put(key, result);
                 return result;
@@ -873,6 +881,7 @@ final class TaskRunner {
             if (result.length() > 5000) result = result.substring(0, 5000);
             submittedMcpWrites.put(writeKey, result);
             task.submitted = true;
+            task.recordMcpFact(remote.getLocalName());
             task.result(Effect.SENT, result);
             return result;
         }
@@ -936,6 +945,7 @@ final class TaskRunner {
             task.notebook.pendingReview(stepId, before, changeType);
         }
         String action = "screen_tap".equals(name) ? "点击" : "screen_swipe".equals(name) ? "滑动" : "按键";
+        task.recordScreenFact();
         task.result(Effect.SENT, "已发送" + action + "操作，结果未核实。");
         task.review = true;
         task.reviewAnnounced = false;
@@ -975,6 +985,7 @@ final class TaskRunner {
         if (searchDecision == NativeSearchGate.Decision.ALREADY_PENDING) {
             task.nativeCalls++;
             task.submitted = true;
+            task.recordNativeFact(command, true);
             task.result(Effect.SENT, "相同影视搜索已在处理，未重复发送，结果未核实。");
             port.trace("native_search_suppressed phase=INITIAL");
             return "";
@@ -1003,6 +1014,7 @@ final class TaskRunner {
             task.rejected();
             return "指令没有发出，请检查语音服务。";
         }
+        task.recordNativeFact(command, false);
         task.result(Effect.SENT, "指令已发送给夏杰，执行结果未核实。");
         return "";
     }

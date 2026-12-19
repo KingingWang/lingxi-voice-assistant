@@ -118,4 +118,21 @@ public class ConversationHistoryTest {
         assertEquals("查新闻", snapshot.get(0).user);
         assertEquals("好的", snapshot.get(0).assistant);
     }
+
+    @Test public void truncatesContextNoteAndCountsItTowardTotalBudget() {
+        ConversationHistory history = new ConversationHistory();
+        history.add("用户", "助手", ConversationHistory.Source.ANSWER, 1_000L, repeat("摘", 200));
+        ConversationHistory.Turn turn = history.snapshot().get(0);
+        assertEquals(1_000L, turn.timestampMs);
+        assertEquals(160, turn.contextNote.codePointCount(0, turn.contextNote.length()));
+        history.clear();
+        // Each pair uses 200 + 240 + 160 = 600 code points; 7 pairs = 4200 > 4000, so 6 remain.
+        for (int i = 1; i <= 7; i++) {
+            history.add(i + repeat("啊", 199), i + repeat("好", 239),
+                    ConversationHistory.Source.ANSWER, i * 100L, i + repeat("摘", 159));
+        }
+        List<ConversationHistory.Turn> snapshot = history.snapshot();
+        assertEquals(6, snapshot.size());
+        assertEquals("2" + repeat("啊", 199), snapshot.get(0).user);
+    }
 }

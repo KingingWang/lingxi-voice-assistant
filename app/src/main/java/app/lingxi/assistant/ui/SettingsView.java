@@ -60,6 +60,9 @@ public final class SettingsView extends ScrollView {
     private final EditText baseUrlInput;
     private final EditText modelInput;
     private final EditText apiKeyInput;
+    private final EditText ttsModelInput;
+    private final EditText ttsBaseUrlInput;
+    private final EditText ttsApiKeyInput;
     private final Button clearKeyButton;
     private final Button validateButton;
     private final CheckBox screenEnabledBox;
@@ -120,12 +123,6 @@ public final class SettingsView extends ScrollView {
         content.addView(apiKeyInput, TvUi.fillMargin(context, 8));
         LinearLayout keyRow = TvUi.row(context);
         clearKeyButton = TvUi.button(context, "清除已保存的 Key");
-        clearKeyButton.setOnClickListener(v -> {
-            clearKeyRequested = true;
-            apiKeyInput.setText("");
-            baseUrlInput.setText("");
-            status("保存后清除模型地址和密钥，改用基础控制。", TvUi.COLOR_WARN);
-        });
         keyRow.addView(clearKeyButton, TvUi.weighted(1f));
         validateButton = TvUi.button(context, "验证连接");
         validateButton.setOnClickListener(v -> validateConnection());
@@ -133,6 +130,34 @@ public final class SettingsView extends ScrollView {
         validateParams.leftMargin = TvUi.dp(context, 8);
         keyRow.addView(validateButton, validateParams);
         content.addView(keyRow, TvUi.fillMargin(context, 8));
+
+        content.addView(TvUi.section(context, "云端 TTS（可选）"));
+        content.addView(TvUi.text(context, "TTS 模型", 18, TvUi.COLOR_TEXT));
+        ttsModelInput = TvUi.field(context, "留空使用夏杰 TTS", settings.getTtsModel(), false);
+        content.addView(ttsModelInput, TvUi.fillMargin(context, 8));
+        content.addView(TvUi.text(context, "TTS 服务地址", 18, TvUi.COLOR_TEXT));
+        ttsBaseUrlInput = TvUi.field(context, "留空沿用 AI 地址",
+                settings.getTtsBaseUrl(), false);
+        content.addView(ttsBaseUrlInput, TvUi.fillMargin(context, 8));
+        content.addView(TvUi.text(context, "TTS 服务密钥", 18, TvUi.COLOR_TEXT));
+        ttsApiKeyInput = TvUi.field(context,
+                settings.getTtsApiKey().isEmpty()
+                        ? "同一地址可留空沿用 AI Key" : "TTS Key（已保存，留空表示不修改）",
+                "", true);
+        content.addView(ttsApiKeyInput, TvUi.fillMargin(context, 8));
+        clearKeyButton.setOnClickListener(v -> {
+            clearKeyRequested = true;
+            apiKeyInput.setText("");
+            baseUrlInput.setText("");
+            ttsModelInput.setText("");
+            ttsBaseUrlInput.setText("");
+            ttsApiKeyInput.setText("");
+            status("保存后清除模型地址和密钥，改用基础控制。", TvUi.COLOR_WARN);
+        });
+        content.addView(TvUi.text(context,
+                "回答生成期间会按句并行合成。云端不可用或播放失败时自动回退夏杰；"
+                        + "更换 TTS 地址不会复用其他地址的密钥。",
+                16f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 12));
 
         content.addView(TvUi.section(context, "屏幕控制"));
         screenEnabledBox = new CheckBox(context);
@@ -276,6 +301,11 @@ public final class SettingsView extends ScrollView {
     public void refresh() {
         baseUrlInput.setText(settings.getBaseUrl());
         modelInput.setText(settings.getModel());
+        ttsModelInput.setText(settings.getTtsModel());
+        ttsBaseUrlInput.setText(settings.getTtsBaseUrl());
+        ttsApiKeyInput.setText("");
+        ttsApiKeyInput.setHint(settings.getTtsApiKey().isEmpty()
+                ? "同一地址可留空沿用 AI Key" : "TTS Key（已保存，留空表示不修改）");
         apiKeyInput.setText("");
         apiKeyInput.setHint(settings.getApiKey().isEmpty()
                 ? "API Key" : "API Key（已保存，留空表示不修改）");
@@ -511,6 +541,9 @@ public final class SettingsView extends ScrollView {
         final String baseUrl = TvUi.textOf(baseUrlInput).trim();
         final String model = TvUi.textOf(modelInput).trim();
         final String apiKey = effectiveApiKey();
+        final String ttsModel = TvUi.textOf(ttsModelInput).trim();
+        final String ttsBaseUrl = TvUi.textOf(ttsBaseUrlInput).trim();
+        final String ttsApiKey = effectiveTtsApiKey();
         final String mcpJson;
         final Map<String, String> favorites;
         try {
@@ -525,7 +558,8 @@ public final class SettingsView extends ScrollView {
         for (Map.Entry<String, CheckBox> toggle : skillBoxes.entrySet()) {
             skillToggles.put(toggle.getKey(), toggle.getValue().isChecked());
         }
-        String error = AppSettings.validationError(baseUrl, apiKey, model, mcpJson, favorites);
+        String error = AppSettings.validationError(baseUrl, apiKey, model,
+                ttsBaseUrl, ttsApiKey, ttsModel, mcpJson, favorites);
         if (!error.isEmpty()) {
             status(error, TvUi.COLOR_DANGER);
             return;
@@ -535,7 +569,7 @@ public final class SettingsView extends ScrollView {
         // AppSettings.save commits synchronously; keep the main thread free on slow storage.
         new Thread(() -> {
             final boolean saved = settings.save(
-                    baseUrl, apiKey, model, mcpJson, screenEnabled,
+                    baseUrl, apiKey, model, ttsBaseUrl, ttsApiKey, ttsModel, mcpJson, screenEnabled,
                     skillToggles, favorites);
             mainHandler.post(() -> {
                 saveButton.setEnabled(true);
@@ -618,6 +652,15 @@ public final class SettingsView extends ScrollView {
 
     private boolean baseUrlChanged() {
         return !TvUi.textOf(baseUrlInput).trim().equals(settings.getBaseUrl());
+    }
+
+    /** A changed TTS endpoint must never inherit the previously saved TTS credential. */
+    private String effectiveTtsApiKey() {
+        String typed = TvUi.textOf(ttsApiKeyInput).trim();
+        if (!typed.isEmpty()) return typed;
+        String url = TvUi.textOf(ttsBaseUrlInput).trim();
+        if (url.isEmpty() || !url.equals(settings.getTtsBaseUrl())) return "";
+        return settings.getTtsApiKey();
     }
 
     private Map<String, String> collectFavorites() {

@@ -28,6 +28,32 @@ public final class ChatClientTest {
                 ChatClient.normalizeChatUrl("http://127.0.0.1:18080"));
     }
 
+    @Test public void contentListenerReceivesOrderedTextDeltas() throws IOException {
+        try (TinyHttpServer server = TinyHttpServer.start((request, response) -> {
+            response.beginStream(200, "text/event-stream");
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj("content", "第一"))))));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj("content", "第二"))))));
+            response.writeChunk(sse(Json.obj("choices", Collections.singletonList(
+                    Json.obj("delta", Json.obj(), "finish_reason", "stop")))));
+            response.writeChunk("data: [DONE]\n\n");
+            response.finishChunked();
+        })) {
+            StringBuilder deltas = new StringBuilder();
+            ChatClient.RequestSource source = new ChatClient.RequestSource() {
+                @Override public ChatClient.Request prepare() {
+                    return new ChatClient.Request(Collections.emptyList(), Collections.emptyList());
+                }
+            };
+            ChatResponse response = new ChatClient(server.baseUrl(), "")
+                    .stream(source, "model", null, 5_000L, deltas::append);
+            assertEquals("第一第二", deltas.toString());
+            assertEquals("第一第二", response.getContent());
+            assertEquals("stop", response.getFinishReason());
+        }
+    }
+
     @Test
     public void streamsContentAndAssemblesToolCalls() throws IOException {
         AtomicReference<String> requestBody = new AtomicReference<>();

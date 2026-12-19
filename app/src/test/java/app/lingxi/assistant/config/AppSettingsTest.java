@@ -75,6 +75,44 @@ public class AppSettingsTest {
         assertFalse(validate("https://example.org", "a\nb", "").isEmpty());
     }
 
+    @Test public void blankTtsModelUsesSharjeckAndBlankUrlInheritsAi() {
+        AppSettings.Snapshot disabled = new AppSettings.Snapshot(Json.obj(
+                "api_base_url", "https://ai.example.org/v1", "api_key", "ai-key"));
+        assertEquals("", disabled.ttsModel);
+        assertFalse(disabled.speechConfigured());
+
+        AppSettings.Snapshot inherited = new AppSettings.Snapshot(Json.obj(
+                "api_base_url", "https://ai.example.org/v1", "api_key", "ai-key",
+                "tts_model", "qwen-audio-3.0-tts-plus"));
+        assertEquals("https://ai.example.org/v1", inherited.speechUrl());
+        assertEquals("ai-key", inherited.speechKey());
+        assertTrue(inherited.speechConfigured());
+    }
+
+    @Test public void differentTtsEndpointRequiresItsOwnCredential() {
+        AppSettings.Snapshot missing = new AppSettings.Snapshot(Json.obj(
+                "api_base_url", "https://ai.example.org/v1", "api_key", "ai-key",
+                "tts_base_url", "https://tts.example.org/v1", "tts_model", "tts-model"));
+        assertEquals("", missing.speechKey());
+        assertFalse(missing.speechConfigured());
+        assertFalse(AppSettings.validationError("https://ai.example.org/v1", "ai-key", "model",
+                "https://tts.example.org/v1", "", "tts-model", "", Collections.emptyMap()).isEmpty());
+
+        AppSettings.Snapshot independent = new AppSettings.Snapshot(Json.obj(
+                "api_base_url", "https://ai.example.org/v1", "api_key", "ai-key",
+                "tts_base_url", "https://tts.example.org/v1", "tts_api_key", "tts-key",
+                "tts_model", "tts-model"));
+        assertEquals("tts-key", independent.speechKey());
+        assertTrue(independent.speechConfigured());
+        assertEquals("", AppSettings.validationError("https://ai.example.org/v1", "ai-key", "model",
+                "https://tts.example.org/v1", "tts-key", "tts-model", "", Collections.emptyMap()));
+    }
+
+    @Test public void explicitlySameTtsEndpointMayInheritAiCredential() {
+        assertEquals("", AppSettings.validationError("https://same.example.org/v1", "ai-key", "model",
+                "https://same.example.org/v1/", "", "tts-model", "", Collections.emptyMap()));
+    }
+
     @Test public void validatesAllMcpEntriesAndExplicitAllowLists() {
         assertFalse(validate("", "", "[null]").isEmpty());
         assertFalse(validate("", "", "[{\"name\":\"x\",\"url\":\"https://h\"}]").isEmpty());

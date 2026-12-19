@@ -69,6 +69,7 @@ public final class AssistantController {
     private String template, capabilities, guardedPrompt, skillsPrompt;
     private TaskSession current;
     private AndroidPort port;
+    private StreamingSpeech speech;
     private boolean closed;
 
     public AssistantController(Context context, StatusListener listener) {
@@ -96,8 +97,13 @@ public final class AssistantController {
         if (closed) return gate.current();
         long generation = gate.begin();
         if (current != null) terminate(true);
+        else if (speech != null) {
+            speech.cancel();
+            speech = null;
+        }
         current = new TaskSession(generation, settings.snapshot(), SystemClock::elapsedRealtime,
                 nativeSearches);
+        speech = new StreamingSpeech(current.settings, nativeClient);
         nativeClient.stopSpeech();
         return generation;
     }
@@ -186,6 +192,10 @@ public final class AssistantController {
     public synchronized void close() {
         closed = true;
         if (current != null) terminate(true);
+        if (speech != null) {
+            speech.cancel();
+            speech = null;
+        }
         gate.begin();
         nativeClient.stopSpeech();
         worker.shutdownNow();
@@ -204,6 +214,10 @@ public final class AssistantController {
         if (current.reminder != null) current.reminder.cancel(false);
         if (current.finalWork != null) current.finalWork.cancel(true);
         current.cancel();
+        if (speech != null && (interrupt || !speech.isFinished())) {
+            speech.cancel();
+            speech = null;
+        }
         if (interrupt && current.worker != null) current.worker.cancel(true);
         if (port != null) port.closeScreen();
         port = null;
@@ -247,7 +261,9 @@ public final class AssistantController {
 
     private void deliver(TaskSession task, String user, String reply) {
         Log.i(TAG, "task metrics " + task.metrics.summary());
-        boolean delivered = reply.isEmpty() || nativeClient.speak(reply);
+        boolean delivered = reply.isEmpty()
+                || speech != null && speech.complete(reply)
+                || speech == null && nativeClient.speak(reply);
         long speechId = ++speechSequence;
         if (task.outcome != null) {
             feedback.emit(task.generation, task.outcome, "");
@@ -437,16 +453,18 @@ public final class AssistantController {
                 if (finalRequest) task.metrics.finalHttpAttempts++;
             });
             List<ConversationHistory.Turn> previous;
+            long snapshotNow;
             synchronized (AssistantController.this) {
                 checkIo();
                 previous = history.snapshot(task);
+                snapshotNow = task.clock.getAsLong();
             }
             String activeTemplate = template;
             if (task.loopMode.guardsActions()) {
                 activeTemplate += "\n\n" + guardedPrompt + "\n\n" + skillsPrompt;
             }
             return Messages.initial(activeTemplate, capabilities, () -> InstalledApps.prompt(context),
-                    memory.prompt(), previous, user);
+                    memory.prompt(), previous, user, snapshotNow);
         }
 
         @Override public Map<String, McpTool> discover() {
@@ -465,19 +483,36 @@ public final class AssistantController {
             long start = task.clock.getAsLong();
             frameWaitMs = 0;
             ChatResponse response;
+            StreamingSpeech.Turn speechTurn = speech == null ? null : speech.beginTurn();
             try {
-                response = client.stream(source, task.settings.model, ioToken, remainingIo());
+                response = client.stream(source, task.settings.model, ioToken, remainingIo(),
+                        speechTurn == null ? null : speechTurn::append);
             } catch (ChatClient.HttpStatusException error) {
+                if (speechTurn != null) speechTurn.discard();
                 // Status only: response bodies may echo prompts, credentials or image data.
                 Log.w(TAG, "model HTTP status=" + error.getStatus());
                 throw error;
             } catch (ChatClient.ProtocolException error) {
+                if (speechTurn != null) speechTurn.discard();
                 Log.w(TAG, "model stream protocol error");
                 throw error;
             } catch (IOException error) {
+                if (speechTurn != null) speechTurn.discard();
                 // Exception class only: messages may contain a configured host or other data.
                 Log.w(TAG, "model I/O error=" + error.getClass().getSimpleName());
                 throw error;
+            } catch (RuntimeException error) {
+                if (speechTurn != null) speechTurn.discard();
+                throw error;
+            }
+            if (speechTurn != null) {
+                String finish = response.getFinishReason();
+                if (!response.hasToolCalls() && (finish.isEmpty() || "stop".equals(finish))
+                        && !ExecutionPolicy.containsImageData(response)) {
+                    speechTurn.seal();
+                } else {
+                    speechTurn.discard();
+                }
             }
             Log.i(TAG, "model ms=" + (task.clock.getAsLong() - start - frameWaitMs)
                     + "; frameWaitMs=" + frameWaitMs
@@ -513,6 +548,9 @@ public final class AssistantController {
             AppSettings.Snapshot live = settings.snapshot();
             if (!live.url.equals(task.settings.url) || !live.key.equals(task.settings.key)
                     || !live.model.equals(task.settings.model) || !live.scope.equals(task.settings.scope)
+                    || !live.ttsUrl.equals(task.settings.ttsUrl)
+                    || !live.ttsKey.equals(task.settings.ttsKey)
+                    || !live.ttsModel.equals(task.settings.ttsModel)
                     || !live.mcp.equals(task.settings.mcp)
                     || !AppSettings.skillsUnchanged(task.settings, live)) {
                 task.cancel();

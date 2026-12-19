@@ -17,14 +17,38 @@ final class Messages {
     static List<Map<String, Object>> initial(String template, String capabilities,
             Supplier<String> installedApps, String memory, List<ConversationHistory.Turn> history,
             String user) {
+        return initial(template, capabilities, installedApps, memory, history, user, -1L);
+    }
+
+    static List<Map<String, Object>> initial(String template, String capabilities,
+            Supplier<String> installedApps, String memory, List<ConversationHistory.Turn> history,
+            String user, long nowMs) {
         List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(text("system", AssistantPrompt.build(template, capabilities, installedApps.get(), memory)));
         for (ConversationHistory.Turn turn : history) {
-            messages.add(text("user", turn.user));
-            messages.add(text("assistant", turn.assistant));
+            messages.add(text("user", formatUser(turn, nowMs)));
+            String assistant = turn.contextNote.isEmpty()
+                    ? turn.assistant
+                    : turn.assistant + "\n" + TaskSession.CONTEXT_NOTE_PREFIX + turn.contextNote;
+            messages.add(text("assistant", assistant));
         }
         messages.add(text("user", user));
         return messages;
+    }
+
+    private static String formatUser(ConversationHistory.Turn turn, long nowMs) {
+        if (nowMs < 0L || turn.timestampMs < 0L || nowMs < turn.timestampMs) {
+            return turn.user;
+        }
+        return "[" + relativeAge(nowMs - turn.timestampMs) + "] " + turn.user;
+    }
+
+    static String relativeAge(long ageMs) {
+        if (ageMs < 120_000L) return "刚刚";
+        if (ageMs < 600_000L) return "几分钟前";
+        if (ageMs < 3_600_000L) return (ageMs / 60_000L) + "分钟前";
+        if (ageMs < 86_400_000L) return (ageMs / 3_600_000L) + "小时前";
+        return (ageMs / 86_400_000L) + "天前";
     }
 
     static Map<String, Object> text(String role, String text) {

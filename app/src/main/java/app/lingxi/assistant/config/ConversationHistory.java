@@ -14,29 +14,44 @@ public final class ConversationHistory {
         public final String user;
         public final String assistant;
         public final Source source;
+        public final long timestampMs;
+        public final String contextNote;
 
         Turn(String user, String assistant, Source source) {
+            this(user, assistant, source, -1L, "");
+        }
+
+        Turn(String user, String assistant, Source source, long timestampMs, String contextNote) {
             this.user = user;
             this.assistant = assistant;
             this.source = source == null ? Source.ANSWER : source;
+            this.timestampMs = timestampMs;
+            this.contextNote = contextNote == null ? "" : contextNote;
         }
     }
 
     private static final int MAX_TURNS = 10;
     private static final int MAX_USER_CHARS = 200;
     private static final int MAX_ASSISTANT_CHARS = 240;
+    private static final int MAX_CONTEXT_NOTE_CHARS = 160;
     private static final int MAX_TOTAL_CHARS = 4_000;
     private final Deque<Turn> turns = new ArrayDeque<>();
 
     public synchronized void add(String user, String assistant) {
-        add(user, assistant, Source.ANSWER);
+        add(user, assistant, Source.ANSWER, -1L, "");
     }
 
     public synchronized void add(String user, String assistant, Source source) {
+        add(user, assistant, source, -1L, "");
+    }
+
+    public synchronized void add(String user, String assistant, Source source,
+                                 long timestampMs, String contextNote) {
         if (user == null || assistant == null
                 || user.trim().isEmpty() || assistant.trim().isEmpty()) return;
+        String note = contextNote == null ? "" : truncate(contextNote.trim(), MAX_CONTEXT_NOTE_CHARS);
         turns.addLast(new Turn(truncate(user.trim(), MAX_USER_CHARS),
-                truncate(assistant.trim(), MAX_ASSISTANT_CHARS), source));
+                truncate(assistant.trim(), MAX_ASSISTANT_CHARS), source, timestampMs, note));
         while (turns.size() > MAX_TURNS || totalChars() > MAX_TOTAL_CHARS) {
             turns.removeFirst();
         }
@@ -59,7 +74,8 @@ public final class ConversationHistory {
         int total = 0;
         for (Turn turn : turns) {
             total += turn.user.codePointCount(0, turn.user.length())
-                    + turn.assistant.codePointCount(0, turn.assistant.length());
+                    + turn.assistant.codePointCount(0, turn.assistant.length())
+                    + turn.contextNote.codePointCount(0, turn.contextNote.length());
         }
         return total;
     }
