@@ -271,6 +271,16 @@ public class TaskRunnerTest {
         assertTrue(rejected.sent.isEmpty());
     }
 
+    @Test public void correctedMusicTargetIsDeliveredToSharjeck() {
+        Device device = new Device(true);
+        device.response = call("sharjeck_execute", "text", "我想听谢春花的借我");
+
+        assertEquals("", device.run("给我放一首借我谢成花的借我"));
+
+        assertEquals(Collections.singletonList("我想听谢春花的借我"), device.sent);
+        assertEquals(1, device.task.nativeCalls);
+    }
+
     @Test public void politeOperaAppLaunchKeepsNativeToolWhenCaptureFails() {
         Device device = new Device(true);
         device.failFrame = 1;

@@ -98,6 +98,24 @@ public final class IntentRouterTest {
                 IntentRouter.mayFallback("播放西游记"));
     }
 
+    @Test public void nativeSubcommandAllowsModelCorrectionWithoutVerbatimAsrMatch() {
+        assertTrue(IntentRouter.allowsNativeSubcommand(
+                "给我放一首借我谢成花的借我", "我想听谢春花的借我", true));
+        assertTrue(IntentRouter.allowsNativeSubcommand(
+                "我想看电剧西游记", "我想看电视剧西游记", true));
+        assertTrue(IntentRouter.allowsNativeSubcommand(
+                "打开影视苍", "打开影视仓", true));
+
+        assertFalse(IntentRouter.allowsNativeSubcommand(
+                "不要播放谢春花的借我", "我想听谢春花的借我", true));
+        assertFalse(IntentRouter.allowsNativeSubcommand(
+                "播放谢春花的借我", "关闭蓝牙", true));
+        assertFalse(IntentRouter.allowsNativeSubcommand(
+                "我想听河南坠子", "打开戏曲多多", false));
+        assertTrue(IntentRouter.allowsNativeSubcommand(
+                "我想听河南坠子", "打开戏曲多多", true));
+    }
+
     @Test public void neverForwardsScreenActionsVerbatimToNativeService() {
         assertFalse(IntentRouter.mayFallback("按一下确定"));
         assertFalse(IntentRouter.mayFallback("点击播放按钮"));

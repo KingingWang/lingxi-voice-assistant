@@ -209,30 +209,17 @@ final class IntentRouter {
         return core.replace("的", "").trim().isEmpty();
     }
 
-    /** Require a user-authorized target, including when the model infers a playback app. */
+    /** Allow ASR correction while retaining local command and volume safety checks. */
     static boolean allowsNativeSubcommand(String user, String command, boolean visual) {
         if (user == null || command == null || !allowsNative(command)) return false;
         if (CommandSafety.isUnrequestedVolumeChange(user, command)) return false;
-        String normalizedUser = CommandSafety.normalize(user);
-        String normalizedCommand = CommandSafety.normalize(command);
-        if (normalizedCommand.isEmpty()) return false;
-        if (containsAny(normalizedUser, NEGATION_TERMS)) return false;
-        if (normalizedUser.contains(normalizedCommand)) return true;
-        // An implicit app launch for opera playback requires visual follow-up. A manual
-        // or a mere mention of a genre does not authorize launching an application.
-        if (visual && ContentRouting.isOperaAppLaunchOnly(command)
-                && ContentRouting.isOperaRequest(user)
-                && normalizedUser.matches(".*(听|看|放|播|找|搜|来一段).*")) return true;
-        if (isVolumeCommand(normalizedCommand)
-                && !CommandSafety.isUnrequestedVolumeChange(user, command)) {
-            return true;
+        if (containsAny(CommandSafety.normalize(user), NEGATION_TERMS)) return false;
+        if (ContentRouting.isOperaAppLaunchOnly(command)
+                && ContentRouting.isOperaRequest(user)) {
+            return visual && CommandSafety.normalize(user)
+                    .matches(".*(听|看|放|播|找|搜|来一段).*");
         }
-
-        // Canonical media commands may add a category verb ("我想看电视剧西游记") while
-        // the user used a shorter form ("播放西游记"). The target itself must still be
-        // present in the current utterance; a model cannot substitute another app/title.
-        String core = stripCommandPrefix(stripPolite(normalizedCommand));
-        return !core.isEmpty() && normalizedUser.contains(core);
+        return true;
     }
 
     /**
@@ -519,10 +506,6 @@ final class IntentRouter {
             }
         }
         return result;
-    }
-
-    private static boolean isVolumeCommand(String value) {
-        return value.contains("音量") || value.contains("声音") || value.contains("静音");
     }
 
     private static boolean containsAny(String value, String... needles) {
