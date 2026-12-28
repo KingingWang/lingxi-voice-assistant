@@ -21,7 +21,6 @@ public final class ScreenAccessibilityService extends AccessibilityService {
     private static final int MAX_DEPTH = 18;
     private static final long OBSERVE_BUDGET_MS = 700L;
     private static final long LIVE_NODE_BUDGET_MS = 1_200L;
-    private static final int MAX_SENSITIVE_REGIONS = 24;
 
     private static volatile ScreenAccessibilityService instance;
 
@@ -112,7 +111,7 @@ public final class ScreenAccessibilityService extends AccessibilityService {
                 && visited[0] < MAX_VISITED_NODES
                 && android.os.SystemClock.elapsedRealtime() < deadline;
         return new NodeIndex(scan.nodes, coverageComplete,
-                scan.staticSensitive, scan.sensitiveRegions, scan.focusNodeId,
+                false, scan.sensitiveRegions, scan.focusNodeId,
                 scan.loading, scan.error, scan.fullscreen, scan.boundary);
     }
 
@@ -267,14 +266,11 @@ public final class ScreenAccessibilityService extends AccessibilityService {
             return new NodeLabelAggregator();
         }
         visited[0]++;
-        // Every visited node's text is checked once so non-clickable password/OTP labels and
-        // login/QR regions are caught. Visible static nodes also provide local title/player
-        // evidence, but NodeIndex.toMapList still offers only clickable targets to the model.
+        // Visible static nodes provide local title/player evidence, but NodeIndex.toMapList
+        // still offers only clickable targets to the model. Page text never stops the task;
+        // action-specific target checks run again immediately before a tap or swipe.
         String text = nodeText(node);
         String description = nodeDescription(node);
-        if (node.isPassword() || ScreenSafety.isHardSensitive(text) || ScreenSafety.isHardSensitive(description)) {
-            scan.staticSensitive = true;
-        }
         if (text.contains("正在搜索") || text.contains("加载中") || text.contains("缓冲")
                 || text.contains("正在获取播放信息")) {
             scan.loading = true;
@@ -286,12 +282,11 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         node.getBoundsInScreen(bounds);
         boolean onScreen = !bounds.isEmpty() && bounds.right > 0 && bounds.bottom > 0
                 && bounds.left < width && bounds.top < height;
+        // The traversal already caps the total node count, so retain every forbidden region.
+        // A fixed smaller region cap would leave later coordinates unchecked now that page
+        // content itself is intentionally not a task-level blocker.
         if (onScreen && (ScreenSafety.isSensitiveTarget(text)
-                        || ScreenSafety.isSensitiveTarget(description))) {
-            if (scan.sensitiveRegions.size() >= MAX_SENSITIVE_REGIONS) {
-                scan.staticSensitive = true;
-                return new NodeLabelAggregator();
-            }
+                || ScreenSafety.isSensitiveTarget(description))) {
             scan.sensitiveRegions.add(new int[]{
                     bounds.left, bounds.top, bounds.right, bounds.bottom});
         }
@@ -333,11 +328,10 @@ public final class ScreenAccessibilityService extends AccessibilityService {
         return labels;
     }
 
-    /** One traversal accumulates targets, sensitive regions and the static-text flag. */
+    /** One traversal accumulates targets and action-specific forbidden regions. */
     private static final class Scan {
         final List<Node> nodes = new ArrayList<>();
         final List<int[]> sensitiveRegions = new ArrayList<>();
-        boolean staticSensitive;
         boolean incomplete;
         int focusNodeId = -1;
         boolean loading;

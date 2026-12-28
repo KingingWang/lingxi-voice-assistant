@@ -20,7 +20,7 @@ import app.lingxi.assistant.llm.CancelToken;
  * Single entry point for screen observation and short screen automation.
  *
  * <p>Every model request owns exactly one fresh frame: {@link #observe()} streams an in-memory
- * screenshot from the root bridge (never a file) after a fresh safety node scan, and any
+ * screenshot from the root bridge (never a file) after a fresh node scan, and any
  * previous frame, node index and Base64 reference are dropped before the capture. Callers
  * decide reuse through {@link #canReuseObservation()}, release the uploaded image through
  * {@link #releaseImage()} and drop everything through {@link #clearObservation()}.
@@ -210,7 +210,7 @@ public final class ScreenController {
     private LongSupplier remainingMs;
     private BooleanSupplier consumeAction;
     private BooleanSupplier authorized = () -> true;
-    private Runnable sensitiveWindow = () -> { };
+    private Runnable rejectedAction = () -> { };
     private long observationDeadlineMs = Long.MAX_VALUE;
     // Prefetch captures run on the controller's capture executor while the task worker reads
     // and releases frames, so all frame state is published through volatile fields.
@@ -266,10 +266,10 @@ public final class ScreenController {
 
     public void beginTask(CancelToken token, LongSupplier remainingMs,
                           BooleanSupplier consumeAction, BooleanSupplier authorized,
-                          Runnable sensitiveWindow) {
+                          Runnable rejectedAction) {
         beginTask(null, token, remainingMs, consumeAction);
         this.authorized = authorized;
-        this.sensitiveWindow = sensitiveWindow;
+        this.rejectedAction = rejectedAction;
     }
 
     /** Invalidates queued bridge work immediately on a new wake. */
@@ -309,7 +309,7 @@ public final class ScreenController {
     }
 
     /**
-     * Captures the single latest frame for the next model request: a fresh safety node scan
+     * Captures the single latest frame for the next model request: a fresh node scan
      * first, then an in-memory screenshot streamed from the root bridge. No file ever touches
      * the disk, and the previous frame, node index and Base64 reference are dropped before the
      * capture starts. Reuse inside one window is the caller's decision through
@@ -348,14 +348,12 @@ public final class ScreenController {
         try {
             stage = "package";
             awaitSharjeckRecognizerRelease();
-            // Fresh identity gate after isolation: unknown window or sensitive package
-            // fails closed before a capture is even queued.
+            // Read the foreground identity before capture so the frame stays bound to it.
             String capturedPackage = awaitReadablePackage();
             stage = "window";
             int capturedWindow = window.windowId();
-            ScreenSafety.checkPackageName(capturedPackage);
-            // One fresh safety scan before the capture starts; the same index is reused for
-            // the observation so a capture never serializes behind a second traversal.
+            // One fresh scan before the capture starts; the same index is reused for the
+            // observation so a capture never serializes behind a second traversal.
             stage = "nodes_read";
             NodeIndex nodes = window.nodes(displayWidth, displayHeight);
             if (nodes == null) {
@@ -363,8 +361,6 @@ public final class ScreenController {
                 throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
                         "节点读取不可用，已停止截图");
             }
-            stage = "nodes_safety";
-            assertIndexSafe(nodes);
             if (!isSameWindow(capturedPackage, capturedWindow)) {
                 throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
                         "窗口已切换，取消采集");
@@ -394,9 +390,6 @@ public final class ScreenController {
                     + " coverage=" + (nodes.isCoverageComplete() ? "complete" : "partial")
                     + " totalMs=" + (clock.now() - observationStarted));
             return observation;
-        } catch (ScreenSafety.ScreenSafetyException blocked) {
-            sensitiveWindow.run();
-            throw blocked;
         } catch (RuntimeException stopped) {
             // Stage names and exception types only: never log package/window content, node
             // text, screenshots, user speech or model payloads.
@@ -442,13 +435,13 @@ public final class ScreenController {
     }
 
     /** Activity transitions can briefly expose no accessibility root. Wait only for that
-     * transient state; a real forbidden package still goes through ScreenSafety immediately. */
+     * transient state, without treating the application or its page text as a task blocker. */
     private String awaitReadablePackage() {
         String packageName = window.packageName();
         if (packageName == null) {
             throw FrameCaptureException.of(
                     FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
-                    "无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+                    "无障碍未开启，无法确认当前截图窗口");
         }
         long deadline = boundedObservationDeadline(WINDOW_READY_WAIT_MAX_MS);
         while (packageName.trim().isEmpty()) {
@@ -468,7 +461,7 @@ public final class ScreenController {
             if (packageName == null) {
                 throw FrameCaptureException.of(
                         FrameCaptureException.Reason.ACCESSIBILITY_DISABLED,
-                        "无障碍未开启，已停用屏幕截图以防止采集敏感窗口");
+                        "无障碍未开启，无法确认当前截图窗口");
             }
         }
         return packageName;
@@ -535,8 +528,8 @@ public final class ScreenController {
     }
 
     /**
-     * Read-only local probe for a known inner-loop target. It scans and safety-checks the
-     * current window without capturing pixels or publishing a reusable observation. A later
+     * Read-only local probe for a known inner-loop target. It scans the current window
+     * without capturing pixels or publishing a reusable observation. A later
      * model frame and every action still go through the normal bound-screenshot path.
      */
     public ScreenFacts probeFacts() {
@@ -554,22 +547,17 @@ public final class ScreenController {
                         "当前窗口尚未就绪，已暂停本地页面探测");
             }
             int windowId = window.windowId();
-            ScreenSafety.checkPackageName(packageName);
             NodeIndex nodes = window.nodes(displayWidth, displayHeight);
             if (nodes == null) {
                 throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
                         "节点读取不可用，已停止本地页面探测");
             }
-            assertIndexSafe(nodes);
             checkObservationPermission();
             if (!isSameWindow(packageName, windowId)) {
                 throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_CHANGED,
                         "本地探测期间窗口已切换");
             }
             return ScreenFacts.from(nodes, packageName, windowId, displayWidth, displayHeight);
-        } catch (ScreenSafety.ScreenSafetyException blocked) {
-            sensitiveWindow.run();
-            throw blocked;
         } finally {
             isolation.close();
         }
@@ -675,7 +663,7 @@ public final class ScreenController {
             return result;
         } catch (ScreenSafety.ScreenSafetyException blocked) {
             discardFrameCache();
-            sensitiveWindow.run();
+            rejectedAction.run();
             throw blocked;
         } finally {
             isolation.close();
@@ -742,7 +730,7 @@ public final class ScreenController {
 
     /**
      * Pre-upload gate used by the orchestrator right before a frame goes to the model: the
-     * live window must still be safe, and the latest observation must still be bound to that
+     * live window must still be readable, and the latest observation must still be bound to that
      * exact window (package + window id). A stale binding is discarded, never sent.
      */
     public void assertObservationAllowed() {
@@ -752,10 +740,6 @@ public final class ScreenController {
         CaptureLease isolation = acquireObservationIsolation();
         try {
             assertObservationAllowedNow();
-        } catch (ScreenSafety.ScreenSafetyException blocked) {
-            discardFrameCache();
-            sensitiveWindow.run();
-            throw blocked;
         } finally {
             isolation.close();
         }
@@ -772,13 +756,11 @@ public final class ScreenController {
             throw FrameCaptureException.of(FrameCaptureException.Reason.WINDOW_NOT_READY,
                     "当前窗口尚未就绪，已停止上传画面");
         }
-        ScreenSafety.checkPackageName(currentPackage);
         NodeIndex index = window.nodes(displayWidth, displayHeight);
         if (index == null) {
             throw FrameCaptureException.of(FrameCaptureException.Reason.NODES_UNAVAILABLE,
                     "节点读取不可用，已停止上传画面");
         }
-        assertIndexSafe(index);
         checkObservationPermission();
         Observation frame = lastObservation;
         if (frame == null || !isSameWindow(frame.getPackageName(), frame.getWindowId())) {
@@ -868,37 +850,6 @@ public final class ScreenController {
             remaining = Math.min(remaining, Math.max(0L, remainingMs.getAsLong()));
         }
         return remaining;
-    }
-
-    /** Fail closed when nodes/package cannot be inspected; never blind-tap a system window. */
-    private void assertSafeWindow() {
-        String currentPackage = window.packageName();
-        if (currentPackage == null) {
-            throw new IllegalStateException("无障碍未开启，已停用屏幕动作以防止误操作系统设置");
-        }
-        if (currentPackage.trim().isEmpty()) {
-            throw new IllegalStateException("当前窗口尚未就绪，已暂停屏幕动作");
-        }
-        ScreenSafety.checkPackageName(currentPackage);
-        NodeIndex index = window.nodes(displayWidth, displayHeight);
-        if (index == null) {
-            throw new IllegalStateException("节点读取不可用，已停止屏幕动作");
-        }
-        assertIndexSafe(index);
-    }
-
-    /** One shared content gate: credential text anywhere (including non-clickable labels)
-     *  blocks the window; forbidden clickable targets block individually. */
-    private static void assertIndexSafe(NodeIndex index) {
-        if (index.hasStaticSensitiveText()) {
-            throw new ScreenSafety.ScreenSafetyException(
-                    "当前窗口包含扫码登录、支付、密码或验证码等敏感内容，已停止操作；"
-                            + "请告知用户这一步需要本人处理");
-        }
-        for (NodeIndex.Node node : index.getNodes()) {
-            ScreenSafety.checkNodeText(node.getText());
-            ScreenSafety.checkNodeText(node.getDescription());
-        }
     }
 
     private interface Action {

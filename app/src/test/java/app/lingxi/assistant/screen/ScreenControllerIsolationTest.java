@@ -118,7 +118,7 @@ public final class ScreenControllerIsolationTest {
         assertEquals(Collections.singletonList("restore"), events);
     }
 
-    @Test public void captureReleasesIsolationAfterTheTargetReadFailsClosed() {
+    @Test public void pageContentDoesNotBlockCaptureAndIsolationIsReleased() {
         List<String> events = new ArrayList<>();
         FakeWindow window = new FakeWindow(events);
         window.pkg = "com.android.settings";
@@ -127,8 +127,12 @@ public final class ScreenControllerIsolationTest {
         controller.beginTask(new CancelToken(), () -> 5000L, () -> true, () -> true,
                 () -> events.add("dismiss"));
 
-        assertThrows(ScreenSafety.ScreenSafetyException.class, controller::observe);
-        assertEquals("[isolate, package, package, window, dismiss, restore]", events.toString());
+        FrameCaptureException failure = assertThrows(FrameCaptureException.class,
+                controller::observe);
+        assertEquals(FrameCaptureException.Reason.BRIDGE_UNAVAILABLE, failure.getReason());
+        assertEquals("[isolate, package, package, window, nodes, package, window, sequence, restore]",
+                events.toString());
+        assertFalse(events.contains("dismiss"));
         assertEquals(1, gate.releases);
     }
 

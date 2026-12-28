@@ -1054,18 +1054,17 @@ public final class RequestStabilityScenarioTest {
             assertEquals(0, device.task.metrics.frameUploadSuccesses);
         }
 
-        Device sensitive = new Device(LoopMode.BASELINE, true,
-                calls(tool("tap", "screen_tap", "node_id", "node-1")));
-        sensitive.injectedCaptureFailures.put(1,
+        Device pageContent = new Device(LoopMode.BASELINE, true,
+                calls(tool("native", "sharjeck_execute", "text",
+                        "我想听谢春花的我一定会爱上你")));
+        pageContent.injectedCaptureFailures.put(1,
                 new app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException("blocked"));
-        try {
-            sensitive.run("点击屏幕");
-            fail("sensitive pages must stop the task");
-        } catch (app.lingxi.assistant.screen.ScreenSafety.ScreenSafetyException expected) {
-            assertEquals(1, sensitive.captures);
-            assertEquals("no sensitive frame may reach the transport", 0, sensitive.bodies.size());
-            assertEquals(0, sensitive.actionsCount);
-        }
+        pageContent.run("播放谢春花的我一定会爱上你");
+        assertEquals(1, pageContent.captures);
+        assertEquals(Collections.singletonList("我想听谢春花的我一定会爱上你"),
+                pageContent.sent);
+        assertEquals(0, pageContent.actionsCount);
+        assertNoImage(pageContent, 0);
 
         Device insufficient = new Device(LoopMode.BASELINE, true,
                 calls(tool("tap", "screen_tap", "node_id", "node-1")),

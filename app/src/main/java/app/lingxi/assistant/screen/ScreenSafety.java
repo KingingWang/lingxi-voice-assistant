@@ -3,10 +3,11 @@ package app.lingxi.assistant.screen;
 import java.util.Locale;
 
 /**
- * Blocks screen actions that could disable Wi-Fi/Bluetooth or enter destructive system flows.
+ * Blocks screen action targets that could disable Wi-Fi/Bluetooth or enter destructive flows.
  *
- * <p>The model is never offered these targets, but text and node descriptions are untrusted, so
- * this local policy is enforced again immediately before every tap, swipe, or key injection.
+ * <p>Page text and package names never block capture or the whole task. Text and node
+ * descriptions are untrusted, so this target policy is enforced immediately before every
+ * tap, swipe, or key injection.
  */
 public final class ScreenSafety {
     private ScreenSafety() {
@@ -28,28 +29,9 @@ public final class ScreenSafety {
                 "清除数据", "卸载", "格式化", "支付", "验证码", "密码");
     }
 
-    private static final String[] HARD_SENSITIVE_TERMS = {
-            "密码", "验证码", "短信码", "校验码", "银行卡", "password", "otp", "pin码",
-            "扫码", "扫一扫", "二维码", "qrcode", "qr码", "请登录", "请登陆", "请先登录", "请先登陆",
-            "账号登录", "帐号登录", "手机登录", "手机号登录", "登录账号", "登录帐号",
-            "支付", "授权确认", "授权支付", "免密支付"
-    };
-
     private static final String[] TARGET_ONLY_TERMS = {
             "登录", "登陆", "注册", "扫码", "扫一扫", "二维码", "qrcode", "qr码"
     };
-
-    /**
-     * Credential-bearing content: password/OTP labels and QR-login/payment/authorization
-     * prompts. These appear mostly on non-clickable static labels, so any occurrence makes
-     * the whole window unsafe to capture or act on, including back/home. A bare "登录" tab without such
-     * prompt wording is deliberately not window-level: dismissing an optional popup
-     * ("我不需要") must stay possible.
-     */
-    public static boolean isHardSensitive(String text) {
-        String value = normalize(text);
-        return !value.isEmpty() && containsAny(value, HARD_SENSITIVE_TERMS);
-    }
 
     /** Targets that must never receive a tap or swipe endpoint; not a window-level block. */
     public static boolean isSensitiveTarget(String text) {
@@ -69,23 +51,6 @@ public final class ScreenSafety {
 
     private static String normalize(String text) {
         return text == null ? "" : text.toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
-    }
-
-    /** Sensitive system windows are blocked as a whole, including coordinate taps and swipes. */
-    public static void checkPackageName(String packageName) {
-        String value = packageName == null ? "" : packageName.toLowerCase(Locale.ROOT);
-        if (value.isEmpty() || value.contains("settings") || value.contains("systemui")
-                || value.contains("packageinstaller") || value.contains("permissioncontroller")
-                || value.contains("recovery") || value.contains("factory")
-                || value.equals("app.lingxi.assistant")) {
-            throw new ScreenSafetyException("screen automation is not allowed in this window");
-        }
-    }
-
-    public static void checkNodeText(String text) {
-        if (isForbiddenTarget(text) || isHardSensitive(text)) {
-            throw new ScreenSafetyException("screen target is not allowed");
-        }
     }
 
     public static void checkKey(String key) {

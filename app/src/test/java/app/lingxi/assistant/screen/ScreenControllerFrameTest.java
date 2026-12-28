@@ -345,7 +345,7 @@ public final class ScreenControllerFrameTest {
         }
     }
 
-    @Test public void everyKeyRequiresBoundSafeWindow() {
+    @Test public void everyKeyRequiresBoundWindowButNotAPackageAllowlist() {
         FakeClock clock = new FakeClock();
         FakeWindow window = new FakeWindow();
         ScreenController controller = controller(clock, window);
@@ -358,21 +358,22 @@ public final class ScreenControllerFrameTest {
             assertTrue(expected.getMessage().contains("绑定失效"));
         }
 
-        // Sensitive window: home/back no longer escape the gate either.
-        controller.publishObservation(frame("data:image/jpeg;base64,AAAA", SAFE_PACKAGE, 7),
-                clock.now(), window.sequence);
+        // Page/package content is not a task-level blocker. The missing test bridge proves
+        // these keys reached the ordinary command transport rather than a page-policy reject.
         window.pkg = "com.android.settings";
+        controller.publishObservation(frame("data:image/jpeg;base64,AAAA", window.pkg, 7),
+                clock.now(), window.sequence);
         try {
             controller.key("home");
-            fail("home must not act inside a sensitive window");
-        } catch (ScreenSafety.ScreenSafetyException expected) {
-            // required: no escape hatch for any key
+            fail("the missing bridge must still stop the key command");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("root bridge I/O failed"));
         }
         try {
             controller.key("back");
-            fail("back must not act inside a sensitive window");
-        } catch (ScreenSafety.ScreenSafetyException expected) {
-            // required
+            fail("the missing bridge must still stop the key command");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("root bridge I/O failed"));
         }
 
         // Accessibility gone mid-task: keys fail closed instead of guessing.
@@ -385,7 +386,7 @@ public final class ScreenControllerFrameTest {
         }
     }
 
-    @Test public void captureFailsClosedBeforeTheBridgeOnSensitiveOrMissingWindows() {
+    @Test public void captureAllowsPageContentButFailsClosedOnMissingWindows() {
         FakeClock clock = new FakeClock();
         FakeWindow window = new FakeWindow();
         ScreenController controller = controller(clock, window);
@@ -393,9 +394,9 @@ public final class ScreenControllerFrameTest {
         window.pkg = "com.android.settings";
         try {
             controller.observe();
-            fail("a sensitive window must never be captured");
-        } catch (ScreenSafety.ScreenSafetyException expected) {
-            // required: gate runs before any bridge request
+            fail("the missing bridge must still stop the capture");
+        } catch (FrameCaptureException expected) {
+            assertEquals(FrameCaptureException.Reason.BRIDGE_UNAVAILABLE, expected.getReason());
         }
 
         window.pkg = null;
@@ -431,19 +432,21 @@ public final class ScreenControllerFrameTest {
         }
     }
 
-    @Test public void newLoginPromptBlocksCaptureAndInvalidatesThePreviousFrame() {
+    @Test public void loginPromptDoesNotInvalidateCaptureOrTask() {
         FakeClock clock = new FakeClock();
         FakeWindow window = new FakeWindow();
         ScreenController controller = controller(clock, window);
         controller.publishObservation(frame("preview", SAFE_PACKAGE, 7), clock.now(), window.sequence);
         window.index = new NodeIndex(Collections.singletonList(
                 new NodeIndex.Node(0, "请先登录", "", true, 0, 0, 40, 40)));
-        org.junit.Assert.assertThrows(ScreenSafety.ScreenSafetyException.class,
-                controller::assertObservationAllowed);
-        org.junit.Assert.assertThrows(ScreenSafety.ScreenSafetyException.class, controller::observe);
-        window.index = emptyIndex(true);
-        assertFalse(controller.canReuseObservation());
-        org.junit.Assert.assertThrows(IllegalStateException.class, () -> controller.key("enter"));
+        controller.assertObservationAllowed();
+        assertTrue(controller.canReuseObservation());
+        try {
+            controller.observe();
+            fail("the missing bridge must still stop the capture");
+        } catch (FrameCaptureException expected) {
+            assertEquals(FrameCaptureException.Reason.BRIDGE_UNAVAILABLE, expected.getReason());
+        }
     }
 
     private static Thread daemonWritingDone(File directory, AtomicReference<Throwable> failure) {

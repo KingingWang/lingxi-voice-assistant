@@ -267,11 +267,11 @@ final class TaskRunner {
                 result = execute(call, catalog.remote(call.getName()), source.foreground);
             } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
                 throw stopped;
-            } catch (ScreenSafety.ScreenSafetyException blockedPage) {
+            } catch (ScreenSafety.ScreenSafetyException blockedAction) {
                 task.rejected();
                 task.outcome = FeedbackEvent.Type.REJECTED;
-                record(batch, i, PendingBatch.REJECTED, "当前页面需要您手动处理。");
-                return "当前页面需要您手动处理。";
+                record(batch, i, PendingBatch.REJECTED, "这个屏幕操作不能执行。");
+                return "这个屏幕操作不能执行。";
             } catch (SecurityException revoked) {
                 visualRevoked = true;
                 task.rejected();
@@ -558,8 +558,6 @@ final class TaskRunner {
                                 + Json.write(metadata), (String) image));
             } catch (CancelToken.CancelledException | TaskSession.Expired e) {
                 throw e;
-            } catch (ScreenSafety.ScreenSafetyException blocked) {
-                throw blocked;
             } catch (SecurityException revoked) {
                 // Losing screen access must not trigger another capture. Ordinary answers
                 // may continue without pixels or screen tools; guarded actions remain blocked.
@@ -593,8 +591,6 @@ final class TaskRunner {
                     ioPort.checkFrame();
                 } catch (CancelToken.CancelledException | TaskSession.Expired e) {
                     throw e;
-                } catch (ScreenSafety.ScreenSafetyException blocked) {
-                    throw blocked;
                 } catch (SecurityException revoked) {
                     return countFrameUpload(unavailableFrame());
                 } catch (FrameCaptureException stale) {
@@ -649,8 +645,6 @@ final class TaskRunner {
                     return refreshed;
                 } catch (CancelToken.CancelledException | TaskSession.Expired stopped) {
                     throw stopped;
-                } catch (ScreenSafety.ScreenSafetyException blocked) {
-                    throw blocked;
                 } catch (SecurityException revoked) {
                     return unavailableFrame();
                 } catch (FrameCaptureException stillStale) {
@@ -920,11 +914,11 @@ final class TaskRunner {
             if (stopped instanceof TaskSession.Expired) task.unknown();
             task.endSideEffect(false);
             throw stopped;
-        } catch (ScreenSafety.ScreenSafetyException blockedPage) {
+        } catch (ScreenSafety.ScreenSafetyException blockedAction) {
             task.endSideEffect(false);
             if (stepId > 0) task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.REJECTED);
             task.rejected();
-            throw blockedPage;
+            throw blockedAction;
         } catch (SecurityException revoked) {
             task.endSideEffect(false);
             if (stepId > 0) task.notebook.markDispatch(stepId, TaskNotebook.Dispatch.REJECTED);

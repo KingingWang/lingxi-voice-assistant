@@ -168,7 +168,8 @@ public final class SettingsView extends ScrollView {
         screenEnabledBox.setChecked(settings.isScreenEnabled());
         content.addView(screenEnabledBox, TvUi.fillMargin(context, 8));
         content.addView(TvUi.text(context, "唤醒后可在识别期间预先截图。除明确的纯天气、纯新闻短问答外，"
-                + "普通问答也会发送画面给所选模型。敏感页面或截图不可用时不发送画面，也不操作屏幕。"
+                + "普通问答也会发送画面给所选模型。页面内容不会中止任务；截图不可用时不发送画面，"
+                + "也不操作屏幕。"
                 + "试说、验证连接不发图。",
                 18f, TvUi.COLOR_MUTED), TvUi.fillMargin(context, 12));
         Button accessibilityButton = TvUi.button(context, "开启屏幕节点读取（无障碍）");
